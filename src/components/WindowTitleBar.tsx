@@ -40,7 +40,7 @@ interface WindowTitleBarProps {
 }
 
 export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
-  currentVersion = '1.1.10',
+  currentVersion = '1.2.0',
   isInRoom = false,
   activeProcessName,
   activePid,

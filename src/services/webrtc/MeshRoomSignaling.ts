@@ -42,6 +42,8 @@ interface KnownMeshPeer {
   nickname: string;
   sessionEpoch: string;
   lastSeen: number;
+  lastStreamSummaryJson: string;
+  lastHelloReplyAt: number;
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -160,6 +162,8 @@ class LightMqttWsClient {
   private reconnectTimer: any = null;
   private closedManually = false;
   private isMqttConnected = false;
+  private awaitingPingResp = false;
+  private reconnectAttempts = 0;
 
   constructor(
     private brokerUrl: string,
@@ -169,6 +173,10 @@ class LightMqttWsClient {
     private onReady: () => void
   ) {
     this.connect();
+  }
+
+  public isReady(): boolean {
+    return Boolean(this.ws && this.ws.readyState === WebSocket.OPEN && this.isMqttConnected);
   }
 
   private connect() {
@@ -206,6 +214,7 @@ class LightMqttWsClient {
 
     this.ws.onclose = () => {
       this.isMqttConnected = false;
+      this.awaitingPingResp = false;
       if (!this.closedManually) {
         this.scheduleReconnect();
       }
@@ -252,6 +261,8 @@ class LightMqttWsClient {
       if (pktType === 0x20) {
         // CONNACK
         this.isMqttConnected = true;
+        this.awaitingPingResp = false;
+        this.reconnectAttempts = 0;
         if (this.ws && this.ws.readyState === WebSocket.OPEN) {
           try {
             this.ws.send(buildMqttSubscribePacket(this.topic, 1) as unknown as BufferSource);
@@ -259,8 +270,12 @@ class LightMqttWsClient {
         }
         this.startPing();
         this.onReady();
+      } else if (pktType === 0xd0) {
+        // PINGRESP: confirma que o socket TCP/WSS está realmente vivo
+        this.awaitingPingResp = false;
       } else if (pktType === 0x30) {
         // PUBLISH
+        this.awaitingPingResp = false;
         if (pktBody.length < 2) continue;
         const topicLen = (pktBody[0] << 8) | pktBody[1];
         const qos = (byte0 & 0x06) >> 1;
@@ -279,20 +294,34 @@ class LightMqttWsClient {
   private startPing() {
     if (this.pingTimer) clearInterval(this.pingTimer);
     this.pingTimer = setInterval(() => {
-      if (this.ws && this.ws.readyState === WebSocket.OPEN && this.isMqttConnected) {
-        try {
-          this.ws.send(MQTT_PINGREQ_PACKET);
-        } catch {}
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.isMqttConnected) {
+        return;
       }
-    }, 22000);
+      // Se o PINGREQ anterior não recebeu PINGRESP em 20s, o socket está zumbi (half-open): reconecta!
+      if (this.awaitingPingResp) {
+        this.cleanupSocket();
+        this.scheduleReconnect();
+        return;
+      }
+      try {
+        this.awaitingPingResp = true;
+        this.ws.send(MQTT_PINGREQ_PACKET);
+      } catch {
+        this.cleanupSocket();
+        this.scheduleReconnect();
+      }
+    }, 20000);
   }
 
   private scheduleReconnect() {
     if (this.closedManually || this.reconnectTimer) return;
+    this.reconnectAttempts = Math.min(this.reconnectAttempts + 1, 6);
+    const baseDelay = Math.min(15000, 1800 * Math.pow(1.6, this.reconnectAttempts - 1));
+    const jitter = Math.floor(Math.random() * 600);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.connect();
-    }, 3000);
+    }, baseDelay + jitter);
   }
 
   public publish(payloadStr: string): boolean {
@@ -309,6 +338,7 @@ class LightMqttWsClient {
 
   private cleanupSocket() {
     this.isMqttConnected = false;
+    this.awaitingPingResp = false;
     this.buffer = new Uint8Array(0);
     if (this.pingTimer) {
       clearInterval(this.pingTimer);
@@ -353,6 +383,7 @@ export class MeshRoomSignaling {
   private seenPacketIds: Set<string> = new Set();
   private knownPeers: Map<string, KnownMeshPeer> = new Map();
   private cachedStreamStatus: any = null;
+  private publishQueue: Promise<void> = Promise.resolve();
 
   private heartbeatTimer: any = null;
   private fastHelloTimers: any[] = [];
@@ -437,17 +468,26 @@ export class MeshRoomSignaling {
       this.mqttClients.push(client);
     });
 
-    // 6. Dispara anúncios iniciais rápidos e mantém heartbeat leve
+    // 6. Dispara anúncios iniciais rápidos e mantém heartbeat leve + limpeza de peers inativos
     this.sendHello(true);
-    this.fastHelloTimers.push(setTimeout(() => this.sendHello(true), 450));
-    this.fastHelloTimers.push(setTimeout(() => this.sendHello(true), 1200));
-    this.fastHelloTimers.push(setTimeout(() => this.sendHello(true), 2500));
+    this.fastHelloTimers.push(setTimeout(() => this.sendHello(true), 600));
+    this.fastHelloTimers.push(setTimeout(() => this.sendHello(true), 1800));
 
     this.heartbeatTimer = setInterval(() => {
-      if (!this.closed) {
-        this.sendHello(false);
+      if (this.closed) return;
+      this.sendHello(false);
+      // Remove peers fantasmas que caíram sem enviar mesh_bye (> 35s sem nenhum pacote)
+      const now = Date.now();
+      for (const [peerId, peer] of Array.from(this.knownPeers.entries())) {
+        if (now - peer.lastSeen > 35000) {
+          this.knownPeers.delete(peerId);
+          this.onSignalingMessage({
+            type: 'peer_left',
+            peer_id: peerId,
+          });
+        }
       }
-    }, 4500);
+    }, 7000);
   }
 
   private setupOptionalServerRelay() {
@@ -554,7 +594,14 @@ export class MeshRoomSignaling {
     );
   }
 
-  private async publishEncrypted(inner: any, targetPeerId?: string): Promise<void> {
+  private publishEncrypted(inner: any, targetPeerId?: string): Promise<void> {
+    // Serializa criptografia e envio em fila FIFO para impedir que pacotes (ex: reset + offer) cheguem fora de ordem
+    const task = this.publishQueue.then(() => this.doPublishEncrypted(inner, targetPeerId));
+    this.publishQueue = task.catch(() => {});
+    return task;
+  }
+
+  private async doPublishEncrypted(inner: any, targetPeerId?: string): Promise<void> {
     if (this.closed || !this.aesKey) return;
 
     const clearPacket: DecryptedMeshPacket = {
@@ -618,7 +665,7 @@ export class MeshRoomSignaling {
   private rememberPacketId(id: string): boolean {
     if (this.seenPacketIds.has(id)) return false;
     this.seenPacketIds.add(id);
-    if (this.seenPacketIds.size > 600) {
+    if (this.seenPacketIds.size > 2000) {
       const first = this.seenPacketIds.values().next().value;
       if (first) this.seenPacketIds.delete(first);
     }
@@ -706,12 +753,17 @@ export class MeshRoomSignaling {
     }
 
     const isNewPeer = !this.knownPeers.has(remotePeerId);
-    this.knownPeers.set(remotePeerId, {
+    const prevSummaryJson = isNewPeer ? '' : existingPeer?.lastStreamSummaryJson || '';
+    const prevReplyAt = isNewPeer ? 0 : existingPeer?.lastHelloReplyAt || 0;
+    const peerRecord: KnownMeshPeer = {
       peerId: remotePeerId,
       nickname: remoteNickname,
       sessionEpoch: remoteEpoch,
       lastSeen: Date.now(),
-    });
+      lastStreamSummaryJson: prevSummaryJson,
+      lastHelloReplyAt: prevReplyAt,
+    };
+    this.knownPeers.set(remotePeerId, peerRecord);
 
     if (inner.type === 'mesh_hello') {
       const peerSummary = inner.peer || {
@@ -720,18 +772,59 @@ export class MeshRoomSignaling {
         is_host: false,
       };
 
-      // Regra determinística de iniciador WebRTC: exatamente 1 dos 2 cria a oferta inicial
-      const shouldInitiate = this.myPeerId > remotePeerId;
+      const summaryFingerprint = JSON.stringify({
+        nickname: peerSummary.nickname,
+        has_screen: !!peerSummary.has_screen,
+        screen_title: peerSummary.screen_title ?? null,
+        screen_resolution: peerSummary.screen_resolution || '1080p',
+        screen_fps: peerSummary.screen_fps || 60,
+        screen_track_id: peerSummary.screen_track_id || '',
+        screen_audio_track_id: peerSummary.screen_audio_track_id || '',
+        screen_stream_id: peerSummary.screen_stream_id || '',
+        has_webcam: !!peerSummary.has_webcam,
+        webcam_track_id: peerSummary.webcam_track_id || '',
+        media_sources: Array.isArray(peerSummary.media_sources) ? peerSummary.media_sources : [],
+        has_isolated_audio: !!peerSummary.has_isolated_audio,
+      });
+
+      const summaryChanged = summaryFingerprint !== peerRecord.lastStreamSummaryJson;
+      peerRecord.lastStreamSummaryJson = summaryFingerprint;
 
       if (inner.reply_needed) {
-        this.sendHello(false, remotePeerId);
+        const now = Date.now();
+        if (isNewPeer || now - peerRecord.lastHelloReplyAt > 2000) {
+          peerRecord.lastHelloReplyAt = now;
+          this.sendHello(false, remotePeerId);
+        }
       }
 
-      this.onSignalingMessage({
-        type: 'peer_joined',
-        initiator: shouldInitiate,
-        peer: peerSummary,
-      });
+      if (isNewPeer) {
+        // Regra determinística de iniciador WebRTC: exatamente 1 dos 2 cria a oferta inicial
+        const shouldInitiate = this.myPeerId > remotePeerId;
+        this.onSignalingMessage({
+          type: 'peer_joined',
+          initiator: shouldInitiate,
+          peer: peerSummary,
+        });
+      } else if (summaryChanged) {
+        // Para peers já conhecidos, NÃO reemite peer_joined (evita tempestade de broadcastStreamStatus e resets)
+        // Em vez disso, sincroniza apenas se o estado de transmissão realmente mudou!
+        this.onSignalingMessage({
+          type: 'stream_status',
+          peer_id: remotePeerId,
+          has_screen: !!peerSummary.has_screen,
+          screen_title: peerSummary.screen_title ?? null,
+          screen_resolution: peerSummary.screen_resolution,
+          screen_fps: peerSummary.screen_fps,
+          screen_track_id: peerSummary.screen_track_id,
+          screen_audio_track_id: peerSummary.screen_audio_track_id,
+          screen_stream_id: peerSummary.screen_stream_id,
+          has_webcam: !!peerSummary.has_webcam,
+          webcam_track_id: peerSummary.webcam_track_id,
+          media_sources: Array.isArray(peerSummary.media_sources) ? peerSummary.media_sources : [],
+          has_isolated_audio: !!peerSummary.has_isolated_audio,
+        });
+      }
       return;
     }
 
@@ -757,6 +850,20 @@ export class MeshRoomSignaling {
         payload: inner.payload,
       });
     } else if (inner.type === 'stream_status') {
+      peerRecord.lastStreamSummaryJson = JSON.stringify({
+        nickname: remoteNickname,
+        has_screen: !!inner.has_screen,
+        screen_title: inner.screen_title ?? null,
+        screen_resolution: inner.screen_resolution || '1080p',
+        screen_fps: inner.screen_fps || 60,
+        screen_track_id: inner.screen_track_id || '',
+        screen_audio_track_id: inner.screen_audio_track_id || '',
+        screen_stream_id: inner.screen_stream_id || '',
+        has_webcam: !!inner.has_webcam,
+        webcam_track_id: inner.webcam_track_id || '',
+        media_sources: Array.isArray(inner.media_sources) ? inner.media_sources : [],
+        has_isolated_audio: !!inner.has_isolated_audio,
+      });
       this.onSignalingMessage(inner);
     } else if (inner.type === 'request_stream') {
       this.onSignalingMessage({

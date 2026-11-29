@@ -383,7 +383,7 @@ export function useWebRtc(): UseWebRtcReturn {
 
   const resetPeerConnection = useCallback((peerId: string) => {
     if (engineRef.current) {
-      engineRef.current.resetPeerConnection(peerId, true);
+      engineRef.current.resetPeerConnection(peerId, true, true);
     }
   }, []);
 
