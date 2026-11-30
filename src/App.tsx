@@ -202,6 +202,7 @@ function MainAppWorkspace() {
     startMediaSource,
     stopMediaSource,
     stopAllMediaSources,
+    updateMediaSourceColorSettings,
     chatMessages,
     performanceLogs,
     telemetryHistory,
@@ -1134,6 +1135,10 @@ function MainAppWorkspace() {
                           isPlainAndroid ? () => switchCameraFacingMode() : undefined
                         }
                         onStopLocalSource={() => stopMediaSource(src.sourceId)}
+                        colorSettings={src.colorSettings}
+                        onChangeColorSettings={(nextSettings) =>
+                          updateMediaSourceColorSettings(src.sourceId, nextSettings)
+                        }
                         onOpenPopup={() => openPopup(selfId, src.title, nickname)}
                         onClosePopup={() => closePopup(selfId)}
                         onToggleWatch={() => {}}
@@ -1354,6 +1359,7 @@ function MainAppWorkspace() {
                   onStopAllSources={stopAllMediaSources}
                   isStreamMirrored={isStreamMirrored}
                   onToggleStreamMirror={toggleStreamMirror}
+                  onUpdateSourceColorSettings={updateMediaSourceColorSettings}
                 />
 
                 {/* Gaveta Discreta 2: Seletor de Janela & Áudio WASAPI (Apenas quando aberto pelo usuário) */}

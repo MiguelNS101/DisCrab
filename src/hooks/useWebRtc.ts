@@ -11,6 +11,7 @@ import {
   ChatMessage,
   ChatAttachment,
   LocalMediaSource,
+  VideoColorSettings,
   VideoInputDeviceInfo,
   AudioInputDeviceInfo,
   WindowItem,
@@ -103,6 +104,7 @@ export interface UseWebRtcReturn {
   startMediaSource: (options?: StartMediaSourceInput) => Promise<LocalMediaSource | null>;
   stopMediaSource: (sourceId: string) => void;
   stopAllMediaSources: () => void;
+  updateMediaSourceColorSettings: (sourceId: string, settings: VideoColorSettings) => void;
   chatMessages: ChatMessage[];
   performanceLogs: PerformanceLogEntry[];
   telemetryHistory: P2PTelemetryPoint[];
@@ -532,6 +534,15 @@ export function useWebRtc(): UseWebRtcReturn {
     syncLocalSourcesState(engine);
   }, [initEngine, syncLocalSourcesState]);
 
+  const updateMediaSourceColorSettings = useCallback(
+    (sourceId: string, settings: VideoColorSettings) => {
+      const engine = initEngine();
+      engine.updateMediaSourceColorSettings(sourceId, settings);
+      syncLocalSourcesState(engine);
+    },
+    [initEngine, syncLocalSourcesState]
+  );
+
   const toggleWebcam = useCallback(
     async (preferredFacingMode?: 'user' | 'environment') => {
       const engine = initEngine();
@@ -685,6 +696,7 @@ export function useWebRtc(): UseWebRtcReturn {
     startMediaSource,
     stopMediaSource,
     stopAllMediaSources,
+    updateMediaSourceColorSettings,
     chatMessages,
     performanceLogs,
     telemetryHistory,

@@ -16,7 +16,17 @@ import {
   Tv,
   PowerOff,
   Activity,
+  SunMedium,
 } from 'lucide-react';
+import { VideoColorSettings } from '../types';
+import {
+  DEFAULT_VIDEO_COLOR_SETTINGS,
+  buildCssFilterFromVideoColorSettings,
+  isDefaultVideoColorSettings,
+  loadSavedVideoColorSettings,
+  saveVideoColorSettings,
+} from '../services/webrtc/VideoColorProcessor';
+import { VideoColorControlsPanel } from './VideoColorControlsPanel';
 
 interface AudioWaveformVisualizerProps {
   stream?: MediaStream | null;
@@ -279,9 +289,12 @@ interface LivePlayerProps {
   cameraFacingMode?: 'user' | 'environment';
   onStopLocalSource?: () => void;
   onResetConnection?: () => void;
+  colorSettings?: VideoColorSettings;
+  onChangeColorSettings?: (settings: VideoColorSettings) => void;
 }
 
 export const LivePlayer: React.FC<LivePlayerProps> = ({
+  id,
   userName,
   title,
   type,
@@ -308,14 +321,72 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
   cameraFacingMode = 'user',
   onStopLocalSource,
   onResetConnection,
+  colorSettings,
+  onChangeColorSettings,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [savedVolumeFlash, setSavedVolumeFlash] = useState(false);
+  const [showColorPanel, setShowColorPanel] = useState(false);
   const flashTimerRef = useRef<any>(null);
 
   const effectiveKind = sourceKind || (type === 'screen' ? 'screen' : 'webcam');
+
+  // Chaves estáveis para ajuste local de espectador (caso o usuário queira clarear a live de um amigo)
+  const viewerColorStorageKeys = React.useMemo(
+    () => [
+      `viewer:${id}`,
+      userName && title ? `viewer:${userName.trim().toLowerCase()}:${title.trim().toLowerCase()}` : '',
+    ],
+    [id, userName, title]
+  );
+
+  const [localViewerColorSettings, setLocalViewerColorSettings] = useState<VideoColorSettings>(() =>
+    !isSelf ? loadSavedVideoColorSettings(viewerColorStorageKeys) : { ...DEFAULT_VIDEO_COLOR_SETTINGS }
+  );
+
+  useEffect(() => {
+    if (!isSelf) {
+      setLocalViewerColorSettings(loadSavedVideoColorSettings(viewerColorStorageKeys));
+    }
+  }, [isSelf, viewerColorStorageKeys]);
+
+  const canAdjustBroadcastColor = Boolean(
+    isSelf &&
+      onChangeColorSettings &&
+      (effectiveKind === 'webcam' || effectiveKind === 'capture_card')
+  );
+  const canAdjustColor = canAdjustBroadcastColor || !isSelf;
+
+  const activeColorSettings: VideoColorSettings = canAdjustBroadcastColor
+    ? colorSettings || DEFAULT_VIDEO_COLOR_SETTINGS
+    : localViewerColorSettings;
+
+  const isColorAdjusted = !isDefaultVideoColorSettings(activeColorSettings);
+
+  const handleColorSettingsChange = (next: VideoColorSettings) => {
+    if (canAdjustBroadcastColor && onChangeColorSettings) {
+      onChangeColorSettings(next);
+    } else if (!isSelf) {
+      setLocalViewerColorSettings(next);
+      saveVideoColorSettings(viewerColorStorageKeys, next);
+    }
+  };
+
+  // ID único do filtro SVG (usado apenas no modo espectador !isSelf quando há ajuste de cor ativo)
+  const svgFilterId = React.useMemo(
+    () => `sc-vid-color-${id.replace(/[^a-zA-Z0-9_-]/g, '_')}`,
+    [id]
+  );
+  const useViewerSvgFilter = !isSelf && isColorAdjusted;
+  const viewerVideoFilterStyle = useViewerSvgFilter
+    ? buildCssFilterFromVideoColorSettings(activeColorSettings, svgFilterId)
+    : undefined;
+  const viewerEffectiveGammaExponent =
+    (1 / Math.max(0.1, activeColorSettings.gamma)) * (activeColorSettings.hdmiRangeFix ? 0.82 : 1.0);
+  const viewerBlackOffset = activeColorSettings.hdmiRangeFix ? 0.02 : 0;
+  const viewerWarmthNorm = activeColorSettings.warmth / 50;
 
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
 
@@ -534,12 +605,47 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
           </div>
         ) : isWatched ? (
           <>
+            {useViewerSvgFilter && (
+              <svg
+                width="0"
+                height="0"
+                className="absolute pointer-events-none"
+                aria-hidden="true"
+              >
+                <defs>
+                  <filter id={svgFilterId} colorInterpolationFilters="sRGB">
+                    <feComponentTransfer>
+                      <feFuncR
+                        type="gamma"
+                        amplitude={activeColorSettings.hdmiRangeFix ? 0.98 : 1}
+                        exponent={viewerEffectiveGammaExponent}
+                        offset={viewerBlackOffset + viewerWarmthNorm * 0.14}
+                      />
+                      <feFuncG
+                        type="gamma"
+                        amplitude={activeColorSettings.hdmiRangeFix ? 0.98 : 1}
+                        exponent={viewerEffectiveGammaExponent}
+                        offset={viewerBlackOffset + viewerWarmthNorm * 0.03}
+                      />
+                      <feFuncB
+                        type="gamma"
+                        amplitude={activeColorSettings.hdmiRangeFix ? 0.98 : 1}
+                        exponent={viewerEffectiveGammaExponent}
+                        offset={viewerBlackOffset - viewerWarmthNorm * 0.14}
+                      />
+                    </feComponentTransfer>
+                  </filter>
+                </defs>
+              </svg>
+            )}
+
             {stream ? (
               <video
                 ref={videoRef}
                 autoPlay
                 playsInline
                 muted={isSelf ? true : isMuted}
+                style={viewerVideoFilterStyle ? { filter: viewerVideoFilterStyle } : undefined}
                 className={`w-full h-full object-contain bg-black transition-transform duration-150 ${
                   isMirrored ? 'scale-x-[-1]' : ''
                 }`}
@@ -616,6 +722,13 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
                 </span>
               )}
 
+              {canAdjustColor && isColorAdjusted && (
+                <span className="text-[10px] font-mono bg-amber-950/85 border border-amber-700/80 text-amber-200 px-1.5 py-0.5 rounded backdrop-blur flex items-center gap-1">
+                  <SunMedium className="w-2.5 h-2.5 text-amber-400" />
+                  {activeColorSettings.hdmiRangeFix ? 'HDMI Fix' : 'Cor/Gama'}
+                </span>
+              )}
+
               {!isSelf && connectionState && connectionState !== 'connected' && (
                 <span className="text-[10px] font-mono bg-amber-950/90 border border-amber-700 text-amber-300 px-2 py-0.5 rounded backdrop-blur flex items-center gap-1">
                   <RefreshCw className="w-2.5 h-2.5 animate-spin" />
@@ -644,8 +757,25 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
               </button>
             )}
 
-            {/* Botões de Ação Superior Direito (Inverter + Reset P2P + Popup + Tela Cheia + Encerrar Fonte) */}
+            {/* Botões de Ação Superior Direito (Cor/Brilho + Inverter + Reset P2P + Popup + Tela Cheia + Encerrar Fonte) */}
             <div className="absolute top-2.5 right-2.5 flex items-center gap-1.5 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity z-10">
+              {canAdjustColor && (
+                <button
+                  onClick={() => setShowColorPanel((prev) => !prev)}
+                  className={`p-1.5 rounded border cursor-pointer backdrop-blur transition-colors ${
+                    showColorPanel || isColorAdjusted
+                      ? 'bg-amber-500/90 border-amber-300 text-black'
+                      : 'bg-neutral-950/80 hover:bg-neutral-800 text-neutral-300 border-neutral-800'
+                  }`}
+                  title={
+                    canAdjustBroadcastColor
+                      ? 'Ajustar Brilho, Gama, Saturação e Faixa HDMI ao vivo na transmissão'
+                      : 'Ajustar Brilho, Gama e Saturação localmente nesta tela'
+                  }
+                >
+                  <SunMedium className="w-4 h-4" />
+                </button>
+              )}
               {onToggleMirror && (
                 <button
                   onClick={onToggleMirror}
@@ -874,6 +1004,29 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
             </button>
           )}
 
+          {/* Botão explícito de Ajuste de Cor, Brilho, Saturação e Gama */}
+          {isWatched && canAdjustColor && (
+            <button
+              type="button"
+              onClick={() => setShowColorPanel((prev) => !prev)}
+              className={`text-[11px] font-mono flex items-center gap-1.5 cursor-pointer px-2 py-1 rounded border transition-colors ${
+                showColorPanel
+                  ? 'bg-amber-500 border-amber-400 text-black font-bold'
+                  : isColorAdjusted
+                  ? 'bg-amber-950/80 border-amber-600 text-amber-200 font-semibold'
+                  : 'bg-neutral-900 hover:bg-neutral-800 border-neutral-800 text-neutral-300'
+              }`}
+              title={
+                canAdjustBroadcastColor
+                  ? 'Ajustar Brilho, Contraste, Saturação, Gama e Correção HDMI Escuro ao vivo para todos na sala'
+                  : 'Ajustar Brilho, Gama e Saturação localmente na sua tela'
+              }
+            >
+              <SunMedium className="w-3.5 h-3.5" />
+              <span>{isColorAdjusted ? 'Imagem*' : 'Imagem'}</span>
+            </button>
+          )}
+
           {/* Botão explícito para Inverter / Espelhar qualquer fonte */}
           {isWatched && onToggleMirror && (
             <button
@@ -918,6 +1071,20 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
           )}
         </div>
       </div>
+
+      {/* Painel Expansível de Ajuste de Imagem (Brilho, Gama, Contraste, Saturação, Temperatura e Correção HDMI) */}
+      {isWatched && canAdjustColor && showColorPanel && (
+        <div className="p-2.5 bg-neutral-950 border-t border-neutral-800">
+          <VideoColorControlsPanel
+            settings={activeColorSettings}
+            onChange={handleColorSettingsChange}
+            mode={canAdjustBroadcastColor ? 'broadcast' : 'local'}
+            sourceKind={effectiveKind}
+            onClose={() => setShowColorPanel(false)}
+            compact
+          />
+        </div>
+      )}
     </div>
   );
 };

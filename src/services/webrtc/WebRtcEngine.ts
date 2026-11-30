@@ -34,8 +34,16 @@ import {
   AudioInputDeviceInfo,
   LocalMediaSource,
   RemoteMediaSourceMeta,
+  VideoColorSettings,
   WindowItem,
 } from '../../types';
+import {
+  VideoColorProcessor,
+  clampVideoColorSettings,
+  isDefaultVideoColorSettings,
+  loadSavedVideoColorSettings,
+  saveVideoColorSettings,
+} from './VideoColorProcessor';
 
 export const RTC_CONFIGURATION: RTCConfiguration = {
   iceServers: [
@@ -273,6 +281,15 @@ export class WebRtcEngine {
   private localScreenStream: MediaStream | null = null;
   private localWebcamStream: MediaStream | null = null;
   private localMediaSources: Map<string, LocalMediaSource> = new Map();
+  private mediaSourceColorProcessors: Map<
+    string,
+    {
+      rawVideoTrack: MediaStreamTrack;
+      processor: VideoColorProcessor | null;
+      settings: VideoColorSettings;
+      storageKeys: string[];
+    }
+  > = new Map();
   private screenTitle: string = '';
   private currentResolution: '720p' | '1080p' | '1440p' = '1080p';
   private currentFps: 30 | 60 = 60;
@@ -308,7 +325,7 @@ export class WebRtcEngine {
   }
 
   public getLocalMediaSources(): LocalMediaSource[] {
-    return Array.from(this.localMediaSources.values());
+    return Array.from(this.localMediaSources.values()).map((src) => ({ ...src }));
   }
 
   /**
@@ -2925,6 +2942,42 @@ export class WebRtcEngine {
       vTrack?.label ||
       (kind === 'capture_card' ? 'Placa de Captura' : 'Webcam');
 
+    const storageKeys = [
+      options.deviceId,
+      sourceId,
+      actualTitle ? `title:${actualTitle.trim().toLowerCase()}` : '',
+    ].filter((k): k is string => Boolean(k && k !== 'default'));
+
+    const savedColorSettings = loadSavedVideoColorSettings(storageKeys);
+    let activeProcessor: VideoColorProcessor | null = null;
+
+    if (vTrack && !isDefaultVideoColorSettings(savedColorSettings)) {
+      try {
+        activeProcessor = new VideoColorProcessor(vTrack, savedColorSettings, fps);
+        const processedTrack = activeProcessor.getOutputTrack();
+        if (kind === 'capture_card' || fps === 60) {
+          try {
+            if ('contentHint' in processedTrack) processedTrack.contentHint = 'motion';
+          } catch {}
+        }
+        stream.addTrack(processedTrack);
+        stream.removeTrack(vTrack);
+      } catch (procErr) {
+        console.warn('[WebRTC] Falha ao iniciar processador de cor GPU (usando vídeo bruto):', procErr);
+        activeProcessor?.dispose();
+        activeProcessor = null;
+      }
+    }
+
+    if (vTrack) {
+      this.mediaSourceColorProcessors.set(sourceId, {
+        rawVideoTrack: vTrack,
+        processor: activeProcessor,
+        settings: savedColorSettings,
+        storageKeys,
+      });
+    }
+
     const localSource: LocalMediaSource = {
       sourceId,
       deviceId: options.deviceId,
@@ -2934,6 +2987,7 @@ export class WebRtcEngine {
       resolution,
       fps,
       stream,
+      colorSettings: savedColorSettings,
     };
 
     this.localMediaSources.set(sourceId, localSource);
@@ -2947,7 +3001,86 @@ export class WebRtcEngine {
       this.attachTracksForPeer(peerId, `source:${sourceId}`);
     }
 
-    return localSource;
+    return { ...localSource };
+  }
+
+  /**
+   * Atualiza brilho, contraste, saturação, gama, temperatura e correção de faixa HDMI em tempo real
+   * para uma webcam ou placa de captura ativa, aplicando diretamente no vídeo transmitido via WebRTC.
+   * Quando volta ao padrão, desliga o shader GPU e retorna para a trilha bruta (zero overhead).
+   */
+  public updateMediaSourceColorSettings(
+    sourceId: string,
+    nextSettings: VideoColorSettings
+  ): LocalMediaSource | null {
+    const localSource = this.localMediaSources.get(sourceId);
+    const procEntry = this.mediaSourceColorProcessors.get(sourceId);
+    if (!localSource || !procEntry) return null;
+
+    const clean = clampVideoColorSettings(nextSettings);
+    saveVideoColorSettings(procEntry.storageKeys, clean);
+    procEntry.settings = clean;
+    localSource.colorSettings = clean;
+
+    const isDefault = isDefaultVideoColorSettings(clean);
+    let swappedTrack: MediaStreamTrack | null = null;
+
+    if (isDefault) {
+      if (procEntry.processor) {
+        const oldProcessed = procEntry.processor.getOutputTrack();
+        const rawTrack = procEntry.rawVideoTrack;
+        if (!localSource.stream.getTracks().includes(rawTrack)) {
+          localSource.stream.addTrack(rawTrack);
+        }
+        try {
+          localSource.stream.removeTrack(oldProcessed);
+        } catch {}
+        procEntry.processor.dispose();
+        procEntry.processor = null;
+        swappedTrack = rawTrack;
+      }
+    } else if (procEntry.processor) {
+      // Já está com o shader GPU ligado: apenas atualiza os uniforms instantaneamente sem trocar track!
+      procEntry.processor.updateSettings(clean);
+    } else {
+      // Transição de neutro -> ativo: cria o shader GPU e faz replaceTrack transparente nos peers
+      try {
+        const processor = new VideoColorProcessor(
+          procEntry.rawVideoTrack,
+          clean,
+          localSource.fps
+        );
+        const processedTrack = processor.getOutputTrack();
+        if (localSource.kind === 'capture_card' || localSource.fps === 60) {
+          try {
+            if ('contentHint' in processedTrack) processedTrack.contentHint = 'motion';
+          } catch {}
+        }
+        localSource.stream.addTrack(processedTrack);
+        try {
+          localSource.stream.removeTrack(procEntry.rawVideoTrack);
+        } catch {}
+        procEntry.processor = processor;
+        swappedTrack = processedTrack;
+      } catch (err) {
+        console.warn('[WebRTC] Erro ao ativar filtro de cor em tempo real:', err);
+      }
+    }
+
+    if (swappedTrack) {
+      const vKey = `source:${sourceId}_video`;
+      for (const peerEntry of this.peers.values()) {
+        const sender = peerEntry.sendersMap.get(vKey);
+        if (sender && peerEntry.pc.getSenders().includes(sender)) {
+          sender.replaceTrack(swappedTrack).catch((err) => {
+            console.warn(`[WebRTC] replaceTrack de filtro de cor falhou (${vKey}):`, err);
+          });
+        }
+      }
+      this.broadcastStreamStatus();
+    }
+
+    return { ...localSource };
   }
 
   /**
@@ -2955,9 +3088,26 @@ export class WebRtcEngine {
    */
   public stopMediaSource(sourceId: string): void {
     const existing = this.localMediaSources.get(sourceId);
+    const procEntry = this.mediaSourceColorProcessors.get(sourceId);
+
+    if (procEntry) {
+      try {
+        procEntry.processor?.dispose();
+      } catch {}
+      try {
+        procEntry.rawVideoTrack.onended = null;
+        procEntry.rawVideoTrack.stop();
+      } catch {}
+      this.mediaSourceColorProcessors.delete(sourceId);
+    }
+
     if (!existing) return;
 
-    existing.stream.getTracks().forEach((t) => t.stop());
+    existing.stream.getTracks().forEach((t) => {
+      try {
+        t.stop();
+      } catch {}
+    });
     this.localMediaSources.delete(sourceId);
 
     const remaining = Array.from(this.localMediaSources.values());

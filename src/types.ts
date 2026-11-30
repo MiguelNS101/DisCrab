@@ -19,6 +19,15 @@ export interface AudioInputDeviceInfo {
   groupId: string;
 }
 
+export interface VideoColorSettings {
+  brightness: number; // 50 a 200 (padrão 100 = normal)
+  contrast: number; // 50 a 200 (padrão 100 = normal)
+  saturation: number; // 0 a 200 (padrão 100 = normal)
+  gamma: number; // 0.50 a 2.40 (padrão 1.00 = normal; > 1 clareia sombras/meios-tons sem estourar brancos)
+  warmth: number; // -50 a 50 (padrão 0 = neutro)
+  hdmiRangeFix: boolean; // Corrige faixa RGB Limited (16-235) vs Full (0-255) e sombras esmagadas de placas HDMI USB
+}
+
 export interface LocalMediaSource {
   sourceId: string;
   deviceId: string;
@@ -28,6 +37,7 @@ export interface LocalMediaSource {
   resolution: '720p' | '1080p' | '1440p';
   fps: 30 | 60;
   stream: MediaStream;
+  colorSettings?: VideoColorSettings;
 }
 
 export interface RemoteMediaSourceMeta {

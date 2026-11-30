@@ -11,13 +11,20 @@ import {
   Camera,
   Layers,
   X,
+  SunMedium,
 } from 'lucide-react';
 import {
   VideoInputDeviceInfo,
   AudioInputDeviceInfo,
   LocalMediaSource,
+  VideoColorSettings,
 } from '../types';
 import { StartMediaSourceInput } from '../hooks/useWebRtc';
+import {
+  DEFAULT_VIDEO_COLOR_SETTINGS,
+  isDefaultVideoColorSettings,
+} from '../services/webrtc/VideoColorProcessor';
+import { VideoColorControlsPanel } from './VideoColorControlsPanel';
 
 interface VideoSourceManagerProps {
   isOpen: boolean;
@@ -31,6 +38,7 @@ interface VideoSourceManagerProps {
   onStopAllSources: () => void;
   isStreamMirrored: (streamId: string) => boolean;
   onToggleStreamMirror: (streamId: string, forceValue?: boolean) => void;
+  onUpdateSourceColorSettings?: (sourceId: string, settings: VideoColorSettings) => void;
 }
 
 export const VideoSourceManager: React.FC<VideoSourceManagerProps> = ({
@@ -45,6 +53,7 @@ export const VideoSourceManager: React.FC<VideoSourceManagerProps> = ({
   onStopAllSources,
   isStreamMirrored,
   onToggleStreamMirror,
+  onUpdateSourceColorSettings,
 }) => {
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
   const [selectedKind, setSelectedKind] = useState<'webcam' | 'capture_card'>('webcam');
@@ -56,6 +65,7 @@ export const VideoSourceManager: React.FC<VideoSourceManagerProps> = ({
   const [invertOnStart, setInvertOnStart] = useState<boolean>(false);
   const [isLoadingDevices, setIsLoadingDevices] = useState<boolean>(false);
   const [isStarting, setIsStarting] = useState<boolean>(false);
+  const [expandedColorSourceId, setExpandedColorSourceId] = useState<string | null>(null);
 
   // Localiza automaticamente a entrada de áudio correspondente à Placa de Captura (mesmo groupId USB ou palavras-chave HDMI/USB)
   const findBestCaptureAudioDeviceId = (videoDev?: VideoInputDeviceInfo): string => {
@@ -228,59 +238,100 @@ export const VideoSourceManager: React.FC<VideoSourceManagerProps> = ({
               const selfStreamId = `self-${src.sourceId}`;
               const mirrored = isStreamMirrored(selfStreamId);
               const hasAudioTrack = src.stream.getAudioTracks().length > 0;
+              const currentColors = src.colorSettings || DEFAULT_VIDEO_COLOR_SETTINGS;
+              const hasCustomColors = !isDefaultVideoColorSettings(currentColors);
+              const isColorOpen = expandedColorSourceId === src.sourceId;
+
               return (
                 <div
                   key={src.sourceId}
-                  className="flex items-center justify-between gap-3 p-2.5 rounded-lg bg-neutral-950 border border-emerald-800/60"
+                  className="rounded-lg bg-neutral-950 border border-emerald-800/60 overflow-hidden"
                 >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    {src.kind === 'capture_card' ? (
-                      <Tv className="w-4 h-4 text-emerald-400 shrink-0" />
-                    ) : (
-                      <Video className="w-4 h-4 text-indigo-400 shrink-0" />
-                    )}
-                    <div className="min-w-0">
-                      <div className="text-xs font-bold text-white truncate flex items-center gap-1.5">
-                        <span className="truncate">{src.title}</span>
-                        <span className="text-[10px] px-1.5 py-0.2 rounded bg-neutral-900 border border-neutral-700 text-neutral-300 shrink-0">
-                          {src.resolution} · {src.fps}fps
-                        </span>
+                  <div className="flex items-center justify-between gap-2 p-2.5 flex-wrap">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      {src.kind === 'capture_card' ? (
+                        <Tv className="w-4 h-4 text-emerald-400 shrink-0" />
+                      ) : (
+                        <Video className="w-4 h-4 text-indigo-400 shrink-0" />
+                      )}
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-white truncate flex items-center gap-1.5">
+                          <span className="truncate">{src.title}</span>
+                          <span className="text-[10px] px-1.5 py-0.2 rounded bg-neutral-900 border border-neutral-700 text-neutral-300 shrink-0">
+                            {src.resolution} · {src.fps}fps
+                          </span>
+                        </div>
+                        <p className="text-[10px] text-neutral-400 truncate flex items-center gap-1.5">
+                          <span>{src.kind === 'capture_card' ? 'Placa de Captura' : 'Webcam'}</span>
+                          <span>·</span>
+                          <span className={hasAudioTrack ? 'text-emerald-400 font-semibold' : 'text-neutral-500'}>
+                            {hasAudioTrack ? 'Áudio da Placa Ativo' : 'Apenas Vídeo (Sem Áudio)'}
+                          </span>
+                        </p>
                       </div>
-                      <p className="text-[10px] text-neutral-400 truncate flex items-center gap-1.5">
-                        <span>{src.kind === 'capture_card' ? 'Placa de Captura' : 'Webcam'}</span>
-                        <span>·</span>
-                        <span className={hasAudioTrack ? 'text-emerald-400 font-semibold' : 'text-neutral-500'}>
-                          {hasAudioTrack ? 'Áudio da Placa Ativo' : 'Apenas Vídeo (Sem Áudio)'}
-                        </span>
-                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                      {onUpdateSourceColorSettings && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedColorSourceId((prev) =>
+                              prev === src.sourceId ? null : src.sourceId
+                            )
+                          }
+                          className={`px-2 py-1 rounded text-[11px] border flex items-center gap-1 cursor-pointer transition-colors ${
+                            isColorOpen
+                              ? 'bg-amber-500 border-amber-400 text-black font-bold'
+                              : hasCustomColors
+                              ? 'bg-amber-950/80 border-amber-600 text-amber-200'
+                              : 'bg-neutral-900 border-neutral-800 text-neutral-300 hover:text-white'
+                          }`}
+                          title="Ajustar brilho, gama, contraste, saturação e corrigir HDMI escuro ao vivo"
+                        >
+                          <SunMedium className="w-3.5 h-3.5" />
+                          <span>{hasCustomColors ? 'Imagem*' : 'Imagem'}</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => onToggleStreamMirror(selfStreamId)}
+                        className={`px-2 py-1 rounded text-[11px] border flex items-center gap-1 cursor-pointer transition-colors ${
+                          mirrored
+                            ? 'bg-indigo-950/90 border-indigo-500 text-indigo-200'
+                            : 'bg-neutral-900 border-neutral-800 text-neutral-300 hover:text-white'
+                        }`}
+                        title="Inverter / Espelhar horizontalmente esta fonte"
+                      >
+                        <FlipHorizontal className="w-3.5 h-3.5" />
+                        <span>{mirrored ? 'Invertido' : 'Inverter'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => onStopSource(src.sourceId)}
+                        className="px-2.5 py-1 rounded text-[11px] bg-red-950/80 hover:bg-red-900 border border-red-800 text-red-200 flex items-center gap-1 cursor-pointer transition-colors"
+                        title="Parar esta fonte"
+                      >
+                        <PowerOff className="w-3.5 h-3.5" />
+                        <span>Parar</span>
+                      </button>
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => onToggleStreamMirror(selfStreamId)}
-                      className={`px-2 py-1 rounded text-[11px] border flex items-center gap-1 cursor-pointer transition-colors ${
-                        mirrored
-                          ? 'bg-indigo-950/90 border-indigo-500 text-indigo-200'
-                          : 'bg-neutral-900 border-neutral-800 text-neutral-300 hover:text-white'
-                      }`}
-                      title="Inverter / Espelhar horizontalmente esta fonte"
-                    >
-                      <FlipHorizontal className="w-3.5 h-3.5" />
-                      <span>{mirrored ? 'Invertido' : 'Inverter'}</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => onStopSource(src.sourceId)}
-                      className="px-2.5 py-1 rounded text-[11px] bg-red-950/80 hover:bg-red-900 border border-red-800 text-red-200 flex items-center gap-1 cursor-pointer transition-colors"
-                      title="Parar esta fonte"
-                    >
-                      <PowerOff className="w-3.5 h-3.5" />
-                      <span>Parar</span>
-                    </button>
-                  </div>
+                  {isColorOpen && onUpdateSourceColorSettings && (
+                    <div className="p-2.5 border-t border-neutral-800 bg-neutral-950/90">
+                      <VideoColorControlsPanel
+                        settings={currentColors}
+                        onChange={(next) => onUpdateSourceColorSettings(src.sourceId, next)}
+                        mode="broadcast"
+                        sourceKind={src.kind}
+                        onClose={() => setExpandedColorSourceId(null)}
+                        compact
+                      />
+                    </div>
+                  )}
                 </div>
               );
             })}
