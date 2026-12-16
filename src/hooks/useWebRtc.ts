@@ -12,6 +12,7 @@ import {
   ChatAttachment,
   LocalMediaSource,
   VideoColorSettings,
+  NetworkBandwidthProfile,
   VideoInputDeviceInfo,
   AudioInputDeviceInfo,
   WindowItem,
@@ -135,6 +136,10 @@ export interface UseWebRtcReturn {
   cameraFacingMode: 'user' | 'environment';
   switchCameraFacingMode: (targetMode?: 'user' | 'environment') => Promise<void>;
   requestPeerStream: (peerId: string, type: string) => void;
+  pausePeerStream: (peerId: string, type: string) => void;
+  networkProfile: NetworkBandwidthProfile;
+  setNetworkProfile: (profile: NetworkBandwidthProfile) => void;
+  isAntiLagThrottling: boolean;
   getStreamVolume: (streamId: string, userName?: string, type?: string) => number;
   setStreamVolume: (
     streamId: string,
@@ -178,6 +183,16 @@ export function useWebRtc(): UseWebRtcReturn {
       return 'user';
     }
   });
+  const [networkProfile, setNetworkProfileState] = useState<NetworkBandwidthProfile>(() => {
+    try {
+      const saved = localStorage.getItem('sc_network_bandwidth_profile_v1');
+      if (saved === 'gaming_anti_lag' || saved === 'balanced' || saved === 'lan_max') {
+        return saved;
+      }
+    } catch {}
+    return 'gaming_anti_lag';
+  });
+  const [isAntiLagThrottling, setIsAntiLagThrottling] = useState(false);
 
   // Mapa persistente de volume por stream e por usuário (salvo em localStorage)
   const [volumeMap, setVolumeMap] = useState<Record<string, number>>(() =>
@@ -293,6 +308,10 @@ export function useWebRtc(): UseWebRtcReturn {
         if (win?.title) {
           setActiveScreenTitle(win.title);
         }
+      },
+      onNetworkAdaptiveChange: (adaptive) => {
+        setNetworkProfileState(adaptive.profile);
+        setIsAntiLagThrottling(adaptive.isThrottling);
       },
     });
 
@@ -596,6 +615,26 @@ export function useWebRtc(): UseWebRtcReturn {
     }
   }, []);
 
+  const pausePeerStream = useCallback((peerId: string, type: string) => {
+    if (engineRef.current) {
+      engineRef.current.pausePeerStream(peerId, type);
+    }
+  }, []);
+
+  const setNetworkProfile = useCallback(
+    (profile: NetworkBandwidthProfile) => {
+      setNetworkProfileState(profile);
+      setIsAntiLagThrottling(false);
+      try {
+        localStorage.setItem('sc_network_bandwidth_profile_v1', profile);
+      } catch {}
+      if (engineRef.current) {
+        engineRef.current.setNetworkProfile(profile);
+      }
+    },
+    []
+  );
+
   /**
    * Recupera a altura (volume) salva de uma stream, buscando pelo ID exato ou pelo apelido do amigo
    */
@@ -717,6 +756,10 @@ export function useWebRtc(): UseWebRtcReturn {
     cameraFacingMode,
     switchCameraFacingMode,
     requestPeerStream,
+    pausePeerStream,
+    networkProfile,
+    setNetworkProfile,
+    isAntiLagThrottling,
     getStreamVolume,
     setStreamVolume,
     toggleStreamMute,

@@ -35,6 +35,7 @@ import {
   LocalMediaSource,
   RemoteMediaSourceMeta,
   VideoColorSettings,
+  NetworkBandwidthProfile,
   WindowItem,
 } from '../../types';
 import {
@@ -61,36 +62,124 @@ export interface VideoQualityProfile {
   width: number;
   height: number;
   fps: 30 | 60;
-  maxBitrate: number; // bps para RTCRtpSender.setParameters
-  minBitrateKbps: number; // kbps para SDP x-google-min-bitrate
-  startBitrateKbps: number; // kbps para SDP x-google-start-bitrate
-  maxBitrateKbps: number; // kbps para SDP b=AS e x-google-max-bitrate
+  maxBitrate: number; // bps para RTCRtpSender.setParameters (teto por peer)
+  minBitrateKbps: number; // kbps suave para SDP x-google-min-bitrate (permite GCC recuar sem travar fila)
+  startBitrateKbps: number; // kbps suave para SDP x-google-start-bitrate (evita burst UDP inicial)
+  maxBitrateKbps: number; // kbps para SDP x-google-max-bitrate
+}
+
+const NETWORK_PROFILE_STORAGE_KEY = 'sc_network_bandwidth_profile_v1';
+
+export function getTotalUploadBudgetBps(profile: NetworkBandwidthProfile): number {
+  switch (profile) {
+    case 'lan_max':
+      return 30_000_000; // 30 Mbps total (LAN / Fibra simétrica alta)
+    case 'balanced':
+      return 12_000_000; // 12 Mbps total compartilhado entre peers ativos
+    case 'gaming_anti_lag':
+    default:
+      return 6_000_000; // 6 Mbps total: evita saturar fila de upload do roteador (zero bufferbloat nos jogos)
+  }
 }
 
 export function getVideoQualityProfile(
   resolution: '720p' | '1080p' | '1440p',
-  fps: 30 | 60
+  fps: 30 | 60,
+  networkProfile: NetworkBandwidthProfile = 'gaming_anti_lag'
 ): VideoQualityProfile {
+  if (networkProfile === 'lan_max') {
+    switch (resolution) {
+      case '1440p':
+        return {
+          width: 2560,
+          height: 1440,
+          fps,
+          maxBitrate: fps === 60 ? 20_000_000 : 14_000_000,
+          minBitrateKbps: 600,
+          startBitrateKbps: 2500,
+          maxBitrateKbps: fps === 60 ? 20000 : 14000,
+        };
+      case '1080p':
+        return {
+          width: 1920,
+          height: 1080,
+          fps,
+          maxBitrate: fps === 60 ? 12_000_000 : 8_500_000,
+          minBitrateKbps: 450,
+          startBitrateKbps: 2000,
+          maxBitrateKbps: fps === 60 ? 12000 : 8500,
+        };
+      case '720p':
+      default:
+        return {
+          width: 1280,
+          height: 720,
+          fps,
+          maxBitrate: fps === 60 ? 6_000_000 : 4_500_000,
+          minBitrateKbps: 350,
+          startBitrateKbps: 1400,
+          maxBitrateKbps: fps === 60 ? 6000 : 4500,
+        };
+    }
+  }
+
+  if (networkProfile === 'balanced') {
+    switch (resolution) {
+      case '1440p':
+        return {
+          width: 2560,
+          height: 1440,
+          fps,
+          maxBitrate: fps === 60 ? 11_000_000 : 8_000_000,
+          minBitrateKbps: 400,
+          startBitrateKbps: 1500,
+          maxBitrateKbps: fps === 60 ? 11000 : 8000,
+        };
+      case '1080p':
+        return {
+          width: 1920,
+          height: 1080,
+          fps,
+          maxBitrate: fps === 60 ? 7_500_000 : 5_000_000,
+          minBitrateKbps: 350,
+          startBitrateKbps: 1200,
+          maxBitrateKbps: fps === 60 ? 7500 : 5000,
+        };
+      case '720p':
+      default:
+        return {
+          width: 1280,
+          height: 720,
+          fps,
+          maxBitrate: fps === 60 ? 4_500_000 : 3_000_000,
+          minBitrateKbps: 250,
+          startBitrateKbps: 900,
+          maxBitrateKbps: fps === 60 ? 4500 : 3000,
+        };
+    }
+  }
+
+  // Padrão: gaming_anti_lag (otimizado para jogos online sem estourar ping / bufferbloat)
   switch (resolution) {
     case '1440p':
       return {
         width: 2560,
         height: 1440,
         fps,
-        maxBitrate: fps === 60 ? 25_000_000 : 18_000_000,
-        minBitrateKbps: 2000,
-        startBitrateKbps: 6500,
-        maxBitrateKbps: fps === 60 ? 25000 : 18000,
+        maxBitrate: fps === 60 ? 6_000_000 : 4_800_000,
+        minBitrateKbps: 300,
+        startBitrateKbps: 1100,
+        maxBitrateKbps: fps === 60 ? 6000 : 4800,
       };
     case '1080p':
       return {
         width: 1920,
         height: 1080,
         fps,
-        maxBitrate: fps === 60 ? 14_000_000 : 10_000_000,
-        minBitrateKbps: 1200,
-        startBitrateKbps: 4000,
-        maxBitrateKbps: fps === 60 ? 14000 : 10000,
+        maxBitrate: fps === 60 ? 4_800_000 : 3_200_000,
+        minBitrateKbps: 250,
+        startBitrateKbps: 900,
+        maxBitrateKbps: fps === 60 ? 4800 : 3200,
       };
     case '720p':
     default:
@@ -98,10 +187,10 @@ export function getVideoQualityProfile(
         width: 1280,
         height: 720,
         fps,
-        maxBitrate: fps === 60 ? 6_000_000 : 4_500_000,
-        minBitrateKbps: 600,
-        startBitrateKbps: 2200,
-        maxBitrateKbps: fps === 60 ? 6000 : 4500,
+        maxBitrate: fps === 60 ? 3_200_000 : 2_000_000,
+        minBitrateKbps: 200,
+        startBitrateKbps: 750,
+        maxBitrateKbps: fps === 60 ? 3200 : 2000,
       };
   }
 }
@@ -220,6 +309,11 @@ export type EngineEventCallback = {
   onChatMessage?: (msg: ChatMessage) => void;
   onPerformanceLog?: (entry: PerformanceLogEntry) => void;
   onDetectedWindowChange?: (win: WindowItem | null) => void;
+  onNetworkAdaptiveChange?: (state: {
+    profile: NetworkBandwidthProfile;
+    isThrottling: boolean;
+    scaleFactor: number;
+  }) => void;
 };
 
 interface InternalPeerEntry {
@@ -245,6 +339,8 @@ interface InternalPeerEntry {
   watchedScreen: boolean;
   watchedWebcam: boolean;
   watchedSources: Set<string>;
+  remotePausedStreams: Set<string>; // Streams locais que ESTE peer remoto pediu para pausar (economiza 100% do upload)
+  baselineRttMs: number;
   receivedTracks: Map<string, { track: MediaStreamTrack; streamId: string }>;
 }
 
@@ -298,6 +394,18 @@ export class WebRtcEngine {
   private detectedWindowInfo: WindowItem | null = null;
   private isBroadcastingScreen = false;
   private isBroadcastingWebcam = false;
+  private networkProfile: NetworkBandwidthProfile = (() => {
+    try {
+      const saved = localStorage.getItem(NETWORK_PROFILE_STORAGE_KEY);
+      if (saved === 'gaming_anti_lag' || saved === 'balanced' || saved === 'lan_max') {
+        return saved;
+      }
+    } catch {}
+    return 'gaming_anti_lag';
+  })();
+  private congestionScaleFactor = 1.0;
+  private calmRttTicks = 0;
+  private lastCongestionLogAt = 0;
   private cameraFacingMode: 'user' | 'environment' = (() => {
     try {
       return localStorage.getItem('sc_camera_facing_mode') === 'environment'
@@ -307,6 +415,29 @@ export class WebRtcEngine {
       return 'user';
     }
   })();
+
+  public getNetworkProfile(): NetworkBandwidthProfile {
+    return this.networkProfile;
+  }
+
+  public isAntiLagThrottling(): boolean {
+    return this.congestionScaleFactor < 0.98;
+  }
+
+  public setNetworkProfile(profile: NetworkBandwidthProfile): void {
+    this.networkProfile = profile;
+    this.congestionScaleFactor = 1.0;
+    this.calmRttTicks = 0;
+    try {
+      localStorage.setItem(NETWORK_PROFILE_STORAGE_KEY, profile);
+    } catch {}
+    this.rebalanceAllPeerSenderParameters();
+    this.callbacks.onNetworkAdaptiveChange?.({
+      profile: this.networkProfile,
+      isThrottling: false,
+      scaleFactor: 1.0,
+    });
+  }
 
   public getCameraFacingMode(): 'user' | 'environment' {
     return this.cameraFacingMode;
@@ -1119,6 +1250,8 @@ export class WebRtcEngine {
       watchedScreen: preservedState?.watchedScreen ?? false,
       watchedWebcam: preservedState?.watchedWebcam ?? false,
       watchedSources: preservedState?.watchedSources ?? new Set<string>(),
+      remotePausedStreams: new Set<string>(),
+      baselineRttMs: 0,
       receivedTracks: new Map(),
     };
     this.peers.set(peerId, peerEntry);
@@ -1275,8 +1408,8 @@ export class WebRtcEngine {
         }
         peerEntry.recoveryAttempts = 0;
 
-        // Reaplica os parâmetros de qualidade assim que o transporte DTLS/SRTP estiver ativo
-        this.applySenderQualityParameters(peerEntry);
+        // Reequilibra o orçamento de upload entre todos os peers ativos assim que o transporte DTLS/SRTP conectar
+        this.rebalanceAllPeerSenderParameters();
 
         // Garante que qualquer faixa já recebida seja vinculada imediatamente à UI
         this.reconcileRemoteTracks(peerId, peerEntry);
@@ -1667,12 +1800,66 @@ export class WebRtcEngine {
   }
 
   /**
-   * Aplica maxBitrate, maxFramerate, scaleResolutionDownBy, degradationPreference = 'balanced'
-   * e prioridade alta para o áudio Opus.
+   * Conta quantas faixas de vídeo ativas (não pausadas pelo receptor) estamos enviando no momento
+   * para dividir o orçamento total de upload de forma justa sem saturar o roteador (evita bufferbloat).
+   */
+  private countActiveVideoUploadSlots(): number {
+    let slots = 0;
+    for (const peerEntry of this.peers.values()) {
+      if (peerEntry.pc.connectionState === 'closed' || peerEntry.pc.connectionState === 'failed') {
+        continue;
+      }
+      if (
+        peerEntry.sendersMap.has('screen_video') &&
+        !peerEntry.remotePausedStreams.has('screen')
+      ) {
+        slots += 1;
+      }
+      for (const [sourceId] of this.localMediaSources.entries()) {
+        const key = `source:${sourceId}`;
+        if (
+          peerEntry.sendersMap.has(`${key}_video`) &&
+          !peerEntry.remotePausedStreams.has(key) &&
+          !peerEntry.remotePausedStreams.has('webcam')
+        ) {
+          slots += 1;
+        }
+      }
+    }
+    return Math.max(1, slots);
+  }
+
+  private rebalanceAllPeerSenderParameters(): void {
+    for (const peerEntry of this.peers.values()) {
+      if (peerEntry.pc.connectionState !== 'closed') {
+        this.applySenderQualityParameters(peerEntry);
+      }
+    }
+  }
+
+  /**
+   * Aplica maxBitrate (dividido pelo orçamento total de upload + controle adaptativo Anti-Ping),
+   * maxFramerate, scaleResolutionDownBy, DSCP networkPriority = 'very-low'/'low' (para JAMAIS
+   * furar a fila de pacotes dos jogos online no roteador/Wi-Fi) e suporte a pausa real no sender.
    */
   private applySenderQualityParameters(peerEntry: InternalPeerEntry) {
-    const profile = getVideoQualityProfile(this.currentResolution, this.currentFps);
+    const profile = getVideoQualityProfile(
+      this.currentResolution,
+      this.currentFps,
+      this.networkProfile
+    );
+    const activeSlots = this.countActiveVideoUploadSlots();
+    const totalBudgetBps =
+      getTotalUploadBudgetBps(this.networkProfile) * this.congestionScaleFactor;
+    const fairShareBps = Math.max(450_000, Math.round(totalBudgetBps / activeSlots));
 
+    // Vídeo SEMPRE usa prioridade de rede baixa ('very-low' no Anti-Ping / 'low' nos demais)
+    // para que pacotes pequenos de jogos (Best-Effort) passem SEMPRE na frente no roteador e Wi-Fi WMM!
+    const videoNetPriority = this.networkProfile === 'gaming_anti_lag' ? 'very-low' : 'low';
+    const degradationPref =
+      this.networkProfile === 'gaming_anti_lag' ? 'balanced' : 'maintain-framerate';
+
+    const screenPaused = peerEntry.remotePausedStreams.has('screen');
     const screenVideoSender = peerEntry.sendersMap.get('screen_video');
     if (screenVideoSender) {
       try {
@@ -1681,21 +1868,27 @@ export class WebRtcEngine {
           params.encodings = [{}];
         }
 
-        // Mantém a taxa de quadros cravada (60 FPS / 30 FPS) mesmo sob alta carga de GPU em Jogos ou Vídeos em Tela Cheia
-        (params as any).degradationPreference = 'maintain-framerate';
+        (params as any).degradationPreference = degradationPref;
 
         let scaleDown = 1.0;
         const vTrack = this.localScreenStream?.getVideoTracks()[0];
-        const actualHeight = vTrack?.getSettings?.().height || this.nativeCaptureHeight || profile.height;
+        const actualHeight =
+          vTrack?.getSettings?.().height || this.nativeCaptureHeight || profile.height;
         if (actualHeight > profile.height) {
           scaleDown = Number((actualHeight / profile.height).toFixed(2));
         }
 
-        params.encodings[0].maxBitrate = profile.maxBitrate;
+        const effectiveScreenBitrate = Math.max(
+          450_000,
+          Math.min(Math.round(profile.maxBitrate * this.congestionScaleFactor), fairShareBps)
+        );
+
+        params.encodings[0].active = !screenPaused;
+        params.encodings[0].maxBitrate = effectiveScreenBitrate;
         params.encodings[0].maxFramerate = profile.fps;
         params.encodings[0].scaleResolutionDownBy = Math.max(1.0, scaleDown);
-        (params.encodings[0] as any).priority = 'high';
-        (params.encodings[0] as any).networkPriority = 'high';
+        (params.encodings[0] as any).priority = 'low';
+        (params.encodings[0] as any).networkPriority = videoNetPriority;
 
         screenVideoSender.setParameters(params).catch((err) => {
           console.warn('[WebRTC] Aviso ao aplicar setParameters no vídeo:', err);
@@ -1712,39 +1905,52 @@ export class WebRtcEngine {
         if (!aParams.encodings || aParams.encodings.length === 0) {
           aParams.encodings = [{}];
         }
+        aParams.encodings[0].active = !screenPaused;
         aParams.encodings[0].maxBitrate = 160_000; // 160 kbps CBR Estéreo
-        (aParams.encodings[0] as any).priority = 'high';
-        (aParams.encodings[0] as any).networkPriority = 'high';
+        (aParams.encodings[0] as any).priority = 'medium';
+        (aParams.encodings[0] as any).networkPriority = 'low';
         screenAudioSender.setParameters(aParams).catch(() => {});
       } catch {}
     }
 
     for (const [sourceId, src] of this.localMediaSources.entries()) {
-      const srcProfile = getVideoQualityProfile(src.resolution, src.fps);
-      const vSender = peerEntry.sendersMap.get(`source:${sourceId}_video`);
+      const srcKey = `source:${sourceId}`;
+      const srcPaused =
+        peerEntry.remotePausedStreams.has(srcKey) ||
+        peerEntry.remotePausedStreams.has('webcam');
+      const srcProfile = getVideoQualityProfile(src.resolution, src.fps, this.networkProfile);
+      const effectiveSrcBitrate = Math.max(
+        400_000,
+        Math.min(Math.round(srcProfile.maxBitrate * this.congestionScaleFactor), fairShareBps)
+      );
+
+      const vSender = peerEntry.sendersMap.get(`${srcKey}_video`);
       if (vSender) {
         try {
           const params = vSender.getParameters();
           if (!params.encodings || params.encodings.length === 0) {
             params.encodings = [{}];
           }
-          (params as any).degradationPreference = 'maintain-framerate';
-          params.encodings[0].maxBitrate = srcProfile.maxBitrate;
+          (params as any).degradationPreference = degradationPref;
+          params.encodings[0].active = !srcPaused;
+          params.encodings[0].maxBitrate = effectiveSrcBitrate;
           params.encodings[0].maxFramerate = srcProfile.fps;
-          (params.encodings[0] as any).priority = 'high';
-          (params.encodings[0] as any).networkPriority = 'high';
+          (params.encodings[0] as any).priority = 'low';
+          (params.encodings[0] as any).networkPriority = videoNetPriority;
           vSender.setParameters(params).catch(() => {});
         } catch {}
       }
-      const aSender = peerEntry.sendersMap.get(`source:${sourceId}_audio`);
+      const aSender = peerEntry.sendersMap.get(`${srcKey}_audio`);
       if (aSender) {
         try {
           const aParams = aSender.getParameters();
           if (!aParams.encodings || aParams.encodings.length === 0) {
             aParams.encodings = [{}];
           }
+          aParams.encodings[0].active = !srcPaused;
           aParams.encodings[0].maxBitrate = 160_000;
-          (aParams.encodings[0] as any).priority = 'high';
+          (aParams.encodings[0] as any).priority = 'medium';
+          (aParams.encodings[0] as any).networkPriority = 'low';
           aSender.setParameters(aParams).catch(() => {});
         } catch {}
       }
@@ -1752,13 +1958,17 @@ export class WebRtcEngine {
   }
 
   /**
-   * Otimiza apenas as linhas a=fmtp do SDP remoto para:
+   * Otimiza as linhas a=fmtp do SDP para:
    * 1. Áudio Opus Estéreo 160kbps CBR com usedtx=0 (elimina cortes em sons baixos/música)
-   * 2. Vídeo High-Bitrate real de acordo com a resolução (6 Mbps em 720p, 14 Mbps em 1080p, 25 Mbps em 1440p)
+   * 2. Vídeo com rampa inicial suave (sem burst UDP que derruba ping de jogos) e teto compatível com o perfil Anti-Ping
    */
   private enhanceSdpForHighQuality(sdpStr: string): string {
     if (!sdpStr) return sdpStr;
-    const profile = getVideoQualityProfile(this.currentResolution, this.currentFps);
+    const profile = getVideoQualityProfile(
+      this.currentResolution,
+      this.currentFps,
+      this.networkProfile
+    );
     const lines = sdpStr.split(/\r?\n/);
     const outLines: string[] = [];
     let currentMediaSection: 'none' | 'audio' | 'video' | 'application' = 'none';
@@ -1944,6 +2154,14 @@ export class WebRtcEngine {
             this.incomingChunksMap.delete(msgId);
             this.callbacks.onChatMessage?.(chatMsg);
           }
+        } else if (data.type === 'stream_subscription' && typeof data.streamType === 'string') {
+          // Controle real de pausa/retomada no transmissor (zera upload para quem clicou em "Pausar")
+          if (data.active === false) {
+            peerEntry.remotePausedStreams.add(data.streamType);
+          } else {
+            peerEntry.remotePausedStreams.delete(data.streamType);
+          }
+          this.rebalanceAllPeerSenderParameters();
         }
       } catch (e) {
         console.error('[WebRTC DataChannel] Erro ao decodificar mensagem de texto:', e);
@@ -2339,12 +2557,43 @@ export class WebRtcEngine {
       peerEntry.requestRetryTimers.set(streamType, retryTimer);
     }
 
+    if (peerEntry?.dc && peerEntry.dc.readyState === 'open') {
+      try {
+        peerEntry.dc.send(
+          JSON.stringify({
+            type: 'stream_subscription',
+            streamType,
+            active: true,
+          })
+        );
+      } catch {}
+    }
+
     console.log(`[WebRTC Engine] Solicitando stream sob demanda (${streamType}) do peer ${targetPeerId}`);
     this.sendWsMessage({
       type: 'request_stream',
       target_peer_id: targetPeerId,
       stream_type: streamType,
     });
+  }
+
+  /**
+   * Avisa o transmissor via DataChannel que pausamos a visualização desta stream,
+   * permitindo que ele zere imediatamente o envio de vídeo/upload para nós (economiza banda e reduz ping).
+   */
+  public pausePeerStream(targetPeerId: string, streamType: string): void {
+    const peerEntry = this.peers.get(targetPeerId);
+    if (peerEntry?.dc && peerEntry.dc.readyState === 'open') {
+      try {
+        peerEntry.dc.send(
+          JSON.stringify({
+            type: 'stream_subscription',
+            streamType,
+            active: false,
+          })
+        );
+      } catch {}
+    }
   }
 
   /**
@@ -3306,7 +3555,9 @@ export class WebRtcEngine {
 
     const normalizedType =
       streamType === 'screen' || streamType.startsWith('source:') ? streamType : 'webcam';
+    peerEntry.remotePausedStreams.delete(normalizedType);
     this.addTracksOnly(peerEntry, normalizedType);
+    this.rebalanceAllPeerSenderParameters();
     this.broadcastStreamStatus();
     this.renegotiatePeer(peerId);
   }
@@ -3367,6 +3618,7 @@ export class WebRtcEngine {
       this.peers.delete(peerId);
       this.peerSignalQueues.delete(peerId);
       this.peerLastResetAt.delete(peerId);
+      this.rebalanceAllPeerSenderParameters();
       this.emitPeersChange();
     }
   }
@@ -3494,6 +3746,17 @@ export class WebRtcEngine {
 
           const peerBitrateKbps = peerInboundKbps + peerOutboundKbps;
 
+          // Atualiza baseline de RTT (latência normal sem fila) para detecção de bufferbloat
+          if (rttMs > 0) {
+            if (peerEntry.baselineRttMs === 0) {
+              peerEntry.baselineRttMs = rttMs;
+            } else if (rttMs < peerEntry.baselineRttMs) {
+              peerEntry.baselineRttMs = Math.round(peerEntry.baselineRttMs * 0.65 + rttMs * 0.35);
+            } else if (rttMs < peerEntry.baselineRttMs + 12) {
+              peerEntry.baselineRttMs = Math.round(peerEntry.baselineRttMs * 0.96 + rttMs * 0.04);
+            }
+          }
+
           // Atualiza as estatísticas individuais no registro do peer
           peerEntry.info.networkStats = {
             rttMs,
@@ -3547,6 +3810,93 @@ export class WebRtcEngine {
         } catch {
           // ignore
         }
+      }
+
+      // Controle Adaptativo Anti-Bufferbloat (protege ping de jogos online em tempo real):
+      // Se estamos transmitindo vídeo e o RTT subir acima da linha de base ou houver perda de pacotes,
+      // reduz imediatamente o teto de upload para esvaziar a fila do roteador/ISP e normalizar o ping!
+      const isUploadingVideo =
+        (this.isBroadcastingScreen || this.localMediaSources.size > 0) &&
+        connectedPeersCount > 0 &&
+        totalOutboundKbps > 250;
+
+      if (isUploadingVideo && this.networkProfile !== 'lan_max') {
+        let worstDeltaMs = 0;
+        let worstActiveRtt = 0;
+        for (const peerEntry of this.peers.values()) {
+          if (peerEntry.pc.connectionState !== 'connected') continue;
+          const st = peerEntry.info.networkStats;
+          if (!st || st.rttMs <= 0 || st.outboundKbps < 150) continue;
+          worstActiveRtt = Math.max(worstActiveRtt, st.rttMs);
+          if (peerEntry.baselineRttMs > 0) {
+            worstDeltaMs = Math.max(worstDeltaMs, st.rttMs - peerEntry.baselineRttMs);
+          }
+        }
+
+        const deltaThreshold = this.networkProfile === 'gaming_anti_lag' ? 32 : 50;
+        const absRttThreshold = this.networkProfile === 'gaming_anti_lag' ? 105 : 135;
+        const lossThreshold = this.networkProfile === 'gaming_anti_lag' ? 2.0 : 3.0;
+
+        const congestionDetected =
+          worstDeltaMs >= deltaThreshold ||
+          worstActiveRtt >= absRttThreshold ||
+          maxPacketLossPct >= lossThreshold;
+
+        if (congestionDetected) {
+          this.calmRttTicks = 0;
+          const nextScale = Math.max(
+            0.35,
+            Math.round(this.congestionScaleFactor * 0.72 * 100) / 100
+          );
+          if (nextScale < this.congestionScaleFactor - 0.01) {
+            this.congestionScaleFactor = nextScale;
+            this.rebalanceAllPeerSenderParameters();
+            this.callbacks.onNetworkAdaptiveChange?.({
+              profile: this.networkProfile,
+              isThrottling: true,
+              scaleFactor: this.congestionScaleFactor,
+            });
+            if (now - this.lastCongestionLogAt > 8000) {
+              this.lastCongestionLogAt = now;
+              this.callbacks.onPerformanceLog?.({
+                id: Math.random().toString(36).substring(2, 9),
+                timestamp: now,
+                peerId: 'system',
+                userName: 'Anti-Ping',
+                type: 'info',
+                message: `Fila de upload detectada (RTT ${worstActiveRtt}ms / +${worstDeltaMs}ms). Reduzindo bitrate para ${Math.round(this.congestionScaleFactor * 100)}% para proteger o ping dos jogos.`,
+              });
+            }
+          }
+        } else if (
+          this.congestionScaleFactor < 1.0 &&
+          worstDeltaMs <= 15 &&
+          worstActiveRtt <= 85 &&
+          maxPacketLossPct < 0.8
+        ) {
+          this.calmRttTicks += 1;
+          if (this.calmRttTicks >= 4) {
+            this.calmRttTicks = 0;
+            this.congestionScaleFactor = Math.min(
+              1.0,
+              Math.round((this.congestionScaleFactor + 0.08) * 100) / 100
+            );
+            this.rebalanceAllPeerSenderParameters();
+            this.callbacks.onNetworkAdaptiveChange?.({
+              profile: this.networkProfile,
+              isThrottling: this.congestionScaleFactor < 0.98,
+              scaleFactor: this.congestionScaleFactor,
+            });
+          }
+        }
+      } else if (!isUploadingVideo && this.congestionScaleFactor < 1.0) {
+        this.congestionScaleFactor = 1.0;
+        this.calmRttTicks = 0;
+        this.callbacks.onNetworkAdaptiveChange?.({
+          profile: this.networkProfile,
+          isThrottling: false,
+          scaleFactor: 1.0,
+        });
       }
 
       // Notifica a UI com a lista atualizada de peers contendo suas estatísticas individuais

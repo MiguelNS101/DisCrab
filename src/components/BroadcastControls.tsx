@@ -15,8 +15,14 @@ import {
   Tv,
   CheckCircle2,
   RefreshCw,
+  Gauge,
 } from 'lucide-react';
-import { WindowItem, AudioSourceMode, LocalMediaSource } from '../types';
+import {
+  WindowItem,
+  AudioSourceMode,
+  LocalMediaSource,
+  NetworkBandwidthProfile,
+} from '../types';
 import {
   isAndroidEnvironment,
   isTauriEnvironment,
@@ -55,6 +61,9 @@ interface BroadcastControlsProps {
   onToggleIsolateAudio: (val: boolean) => void;
   onChangeFps: (val: 30 | 60) => void;
   onChangeResolution: (res: '720p' | '1080p' | '1440p') => void;
+  networkProfile?: NetworkBandwidthProfile;
+  onChangeNetworkProfile?: (profile: NetworkBandwidthProfile) => void;
+  isAntiLagThrottling?: boolean;
   activeAudioLabel?: string;
 }
 
@@ -77,6 +86,9 @@ export const BroadcastControls: React.FC<BroadcastControlsProps> = ({
   onSwitchCameraFacingMode,
   onChangeFps,
   onChangeResolution,
+  networkProfile = 'gaming_anti_lag',
+  onChangeNetworkProfile,
+  isAntiLagThrottling = false,
 }) => {
   const activeCount = localMediaSources.length;
   const isAndroid = isAndroidEnvironment();
@@ -89,6 +101,7 @@ export const BroadcastControls: React.FC<BroadcastControlsProps> = ({
     getAntiBlackScreenPreference()
   );
   const [showAntiBlackMenu, setShowAntiBlackMenu] = useState<boolean>(false);
+  const [showNetworkMenu, setShowNetworkMenu] = useState<boolean>(false);
   const [browserLaunchStatus, setBrowserLaunchStatus] = useState<string | null>(null);
 
   // Escuta detecção inicial e eventos de prontidão da ponte Android nativa (APK do Quest 3)
@@ -441,8 +454,50 @@ export const BroadcastControls: React.FC<BroadcastControlsProps> = ({
           )}
         </div>
 
-        {/* Seletores Alinhados de Resolução e FPS */}
-        <div className="flex items-center gap-1.5">
+        {/* Seletores Alinhados de Anti-Ping (Upload), Resolução e FPS */}
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {onChangeNetworkProfile && (
+            <button
+              type="button"
+              onClick={() => setShowNetworkMenu((prev) => !prev)}
+              className={`sc-btn h-8 flex items-center gap-1.5 px-2.5 rounded-lg font-mono text-[11px] font-bold whitespace-nowrap transition-all border cursor-pointer ${
+                isAntiLagThrottling
+                  ? 'bg-amber-950/75 border-amber-500/80 text-amber-200'
+                  : networkProfile === 'gaming_anti_lag'
+                  ? 'bg-emerald-950/60 border-emerald-500/60 text-emerald-300 hover:bg-emerald-950/90'
+                  : networkProfile === 'balanced'
+                  ? 'bg-cyan-950/50 border-cyan-600/60 text-cyan-200 hover:bg-cyan-950/80'
+                  : 'bg-neutral-950 border-neutral-700 text-neutral-300 hover:text-white'
+              }`}
+              title={
+                isAntiLagThrottling
+                  ? 'Anti-Ping reduziu o bitrate automaticamente para evitar lag nos jogos!'
+                  : 'Modo de Rede / Proteção de Ping nos Jogos (clique para escolher o limite de upload)'
+              }
+            >
+              <Gauge
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  isAntiLagThrottling
+                    ? 'text-amber-400 animate-pulse'
+                    : networkProfile === 'gaming_anti_lag'
+                    ? 'text-emerald-400'
+                    : networkProfile === 'balanced'
+                    ? 'text-cyan-400'
+                    : 'text-neutral-400'
+                }`}
+              />
+              <span>
+                {networkProfile === 'gaming_anti_lag'
+                  ? isAntiLagThrottling
+                    ? 'Anti-Ping (Atuando)'
+                    : 'Anti-Ping'
+                  : networkProfile === 'balanced'
+                  ? '12 Mbps'
+                  : 'LAN Max'}
+              </span>
+            </button>
+          )}
+
           <div className="h-8 flex items-center gap-0.5 bg-neutral-950 border border-neutral-800 rounded-lg p-0.5 text-[11px] font-mono">
             {(['720p', '1080p', '1440p'] as const).map((res) => (
               <button
@@ -478,6 +533,79 @@ export const BroadcastControls: React.FC<BroadcastControlsProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Painel de Proteção de Ping nos Jogos (Controle de Upload & Anti-Bufferbloat) */}
+      {showNetworkMenu && onChangeNetworkProfile && (
+        <div className="p-3 rounded-xl bg-neutral-950/95 border border-emerald-500/40 font-mono text-xs space-y-2.5 animate-in fade-in duration-150">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-2 text-emerald-200 font-bold">
+              <Gauge className="w-4 h-4 text-emerald-400 shrink-0" />
+              <span>Proteção de Ping em Jogos (Anti-Bufferbloat & Divisão de Upload)</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowNetworkMenu(false)}
+              className="text-[11px] text-neutral-400 hover:text-white cursor-pointer px-1"
+            >
+              Fechar
+            </button>
+          </div>
+
+          <p className="text-[11px] text-neutral-300 leading-relaxed">
+            Controla o upload total dividido entre todos os amigos assistindo, envia vídeo com prioridade baixa no roteador/Wi-Fi (para pacotes do jogo passarem sempre na frente) e reduz automaticamente o bitrate se o ping subir.
+          </p>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            {(
+              [
+                {
+                  id: 'gaming_anti_lag' as const,
+                  title: 'Anti-Ping Jogos (Padrão)',
+                  cap: 'Teto total 6 Mbps · Auto',
+                  desc: 'Ideal jogando online (CS2, Valorant, LoL, etc.). Mantém ping estável mesmo com vários amigos na sala.',
+                },
+                {
+                  id: 'balanced' as const,
+                  title: 'Balanceado',
+                  cap: 'Teto total 12 Mbps · Auto',
+                  desc: 'Mais nitidez em 1080p/1440p para conexões fibra com bom upload, ainda protegendo contra picos de ping.',
+                },
+                {
+                  id: 'lan_max' as const,
+                  title: 'Máxima / LAN',
+                  cap: 'Teto total 30 Mbps',
+                  desc: 'Qualidade máxima sem redução automática (recomendado para assistir filmes ou rede local/fibra simétrica).',
+                },
+              ]
+            ).map((opt) => {
+              const active = networkProfile === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => onChangeNetworkProfile(opt.id)}
+                  className={`p-2.5 rounded-lg border text-left transition-all cursor-pointer ${
+                    active
+                      ? opt.id === 'gaming_anti_lag'
+                        ? 'bg-emerald-950/70 border-emerald-400 text-white'
+                        : opt.id === 'balanced'
+                        ? 'bg-cyan-950/60 border-cyan-400 text-white'
+                        : 'bg-indigo-950/60 border-indigo-400 text-white'
+                      : 'bg-neutral-900/80 border-neutral-800 text-neutral-300 hover:border-neutral-600'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="font-bold text-[11px]">{opt.title}</span>
+                    {active && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />}
+                  </div>
+                  <div className="text-[10px] text-emerald-300/90 mt-0.5">{opt.cap}</div>
+                  <p className="text-[10px] text-neutral-400 mt-1 leading-snug">{opt.desc}</p>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Painel Anti-Tela Preta (Crunchyroll, Disney+, Netflix & 60 FPS Tela Cheia) */}
       {!isAntiBlackBtnDisabled && showAntiBlackMenu && (

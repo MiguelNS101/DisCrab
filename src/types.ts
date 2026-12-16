@@ -124,3 +124,6 @@ export interface StreamPopupState {
 }
 
 export type AudioSourceMode = 'selected_window' | 'other_window' | 'all_except_discord';
+
+export type NetworkBandwidthProfile = 'gaming_anti_lag' | 'balanced' | 'lan_max';
+

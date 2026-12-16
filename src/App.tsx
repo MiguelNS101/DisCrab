@@ -223,6 +223,10 @@ function MainAppWorkspace() {
     cameraFacingMode,
     switchCameraFacingMode,
     requestPeerStream,
+    pausePeerStream,
+    networkProfile,
+    setNetworkProfile,
+    isAntiLagThrottling,
     getStreamVolume,
     setStreamVolume,
     toggleStreamMute,
@@ -549,8 +553,14 @@ function MainAppWorkspace() {
   }
 
   const handleToggleWatch = (stream: StreamItem & { peerId: string }) => {
+    const streamKey = stream.source_id
+      ? `source:${stream.source_id}`
+      : stream.type === 'webcam'
+      ? 'webcam'
+      : 'screen';
+
     if (stream.is_watched) {
-      // Usuário clicou em "Pausar": desativa a reprodução local e suspende as tracks sem derrubar a conexão P2P
+      // Usuário clicou em "Pausar": desativa a reprodução local e avisa o transmissor para zerar o envio de upload
       setPausedStreams((prev) => ({
         ...prev,
         [stream.id]: true,
@@ -560,6 +570,7 @@ function MainAppWorkspace() {
           t.enabled = false;
         });
       }
+      pausePeerStream(stream.peerId, streamKey);
       return;
     }
 
@@ -1263,6 +1274,9 @@ function MainAppWorkspace() {
                     onToggleIsolateAudio={setIsolateAudio}
                     onChangeFps={setFps}
                     onChangeResolution={setResolution}
+                    networkProfile={networkProfile}
+                    onChangeNetworkProfile={setNetworkProfile}
+                    isAntiLagThrottling={isAntiLagThrottling}
                     activeAudioLabel={getEffectiveAudioLabel()}
                   />
 

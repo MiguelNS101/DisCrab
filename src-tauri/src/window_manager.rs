@@ -211,16 +211,15 @@ pub fn force_restore_and_check_offscreen_win32(_raw_hwnd: isize, _force_unminimi
     false
 }
 
-/// Otimiza o processo do DisCrab e seus subprocessos para manter 60 FPS cravados mesmo quando
-/// um Jogo em Tela Cheia (Fullscreen Exclusive / Borderless) ou Vídeo em Tela Cheia estiver em primeiro plano:
-/// 1. Eleva a prioridade do processo para `ABOVE_NORMAL_PRIORITY_CLASS`.
+/// Otimiza o processo do DisCrab para manter fluidez em segundo plano sem competir com jogos:
+/// 1. Mantém prioridade NORMAL_PRIORITY_CLASS para JAMAIS roubar fatias de CPU/rede do jogo em primeiro plano.
 /// 2. Desativa o EcoQoS / Efficiency Mode do Windows 10/11 (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED` e `IGNORE_TIMER_RESOLUTION`).
-/// 3. Solicita resolução de timer de 1ms no kernel (`timeBeginPeriod(1)`) para evitar que o agendador caia para 15.6ms (~15-20 FPS).
+/// 3. Solicita resolução de timer de 1ms no kernel (`timeBeginPeriod(1)`) para evitar quedas de FPS em background.
 #[cfg(windows)]
 pub fn optimize_process_for_fullscreen_streaming() {
     use windows::Win32::System::Threading::{
         GetCurrentProcess, ProcessPowerThrottling, SetPriorityClass, SetProcessInformation,
-        ABOVE_NORMAL_PRIORITY_CLASS, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        NORMAL_PRIORITY_CLASS, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
         PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
     };
 
@@ -243,9 +242,10 @@ pub fn optimize_process_for_fullscreen_streaming() {
         let _ = timeBeginPeriod(1);
 
         let proc = GetCurrentProcess();
-        let _ = SetPriorityClass(proc, ABOVE_NORMAL_PRIORITY_CLASS);
+        // Mantém prioridade normal para nunca preemptar threads de rede/renderização de jogos online
+        let _ = SetPriorityClass(proc, NORMAL_PRIORITY_CLASS);
 
-        // Desativa completamente o Power Throttling (EcoQoS) e o relaxamento de timer em background
+        // Desativa apenas o EcoQoS (Efficiency Mode) em background para não cair para 15 FPS
         let power_state = PROCESS_POWER_THROTTLING_STATE {
             Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
             ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED
