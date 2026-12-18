@@ -185,12 +185,12 @@ export function useWebRtc(): UseWebRtcReturn {
   });
   const [networkProfile, setNetworkProfileState] = useState<NetworkBandwidthProfile>(() => {
     try {
-      const saved = localStorage.getItem('sc_network_bandwidth_profile_v1');
+      const saved = localStorage.getItem('sc_network_bandwidth_profile_v2');
       if (saved === 'gaming_anti_lag' || saved === 'balanced' || saved === 'lan_max') {
         return saved;
       }
     } catch {}
-    return 'gaming_anti_lag';
+    return 'balanced';
   });
   const [isAntiLagThrottling, setIsAntiLagThrottling] = useState(false);
 
@@ -626,7 +626,7 @@ export function useWebRtc(): UseWebRtcReturn {
       setNetworkProfileState(profile);
       setIsAntiLagThrottling(false);
       try {
-        localStorage.setItem('sc_network_bandwidth_profile_v1', profile);
+        localStorage.setItem('sc_network_bandwidth_profile_v2', profile);
       } catch {}
       if (engineRef.current) {
         engineRef.current.setNetworkProfile(profile);

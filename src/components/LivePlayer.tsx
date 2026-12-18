@@ -121,7 +121,7 @@ const AudioWaveformVisualizer: React.FC<AudioWaveformVisualizerProps> = ({
     const renderFrame = (now: number) => {
       if (!analyser || !canvas) return;
 
-      if (now - lastDrawTime < 42) {
+      if (document.hidden || now - lastDrawTime < 50) {
         rafId = requestAnimationFrame(renderFrame);
         return;
       }

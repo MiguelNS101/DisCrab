@@ -1234,7 +1234,7 @@ pub fn run() {
         // para que Jogos em Tela Cheia e Vídeos em Tela Cheia mantenham 60 FPS cravados na transmissão
         std::env::set_var(
             "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-            "--disable-features=DirectCompositionVideoOverlays,UseMultiPlaneFormatForHardwareVideo,CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,ThrottleDisplayNoneAndVisibilityHiddenCrossOriginIframes,UseEcoQoSForBackgroundProcess,WebRtcHideLocalIpsWithMdns --disable-direct-composition-video-overlays --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-frame-rate-limit --autoplay-policy=no-user-gesture-required",
+            "--disable-features=DirectCompositionVideoOverlays,UseMultiPlaneFormatForHardwareVideo,CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,ThrottleDisplayNoneAndVisibilityHiddenCrossOriginIframes,UseEcoQoSForBackgroundProcess,WebRtcHideLocalIpsWithMdns --disable-direct-composition-video-overlays --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --autoplay-policy=no-user-gesture-required",
         );
         optimize_process_for_fullscreen_streaming();
         heal_layered_browser_windows();

@@ -86,7 +86,7 @@ export const BroadcastControls: React.FC<BroadcastControlsProps> = ({
   onSwitchCameraFacingMode,
   onChangeFps,
   onChangeResolution,
-  networkProfile = 'gaming_anti_lag',
+  networkProfile = 'balanced',
   onChangeNetworkProfile,
   isAntiLagThrottling = false,
 }) => {
@@ -477,9 +477,7 @@ export const BroadcastControls: React.FC<BroadcastControlsProps> = ({
             >
               <Gauge
                 className={`w-3.5 h-3.5 shrink-0 ${
-                  isAntiLagThrottling
-                    ? 'text-amber-400 animate-pulse'
-                    : networkProfile === 'gaming_anti_lag'
+                  networkProfile === 'gaming_anti_lag'
                     ? 'text-emerald-400'
                     : networkProfile === 'balanced'
                     ? 'text-cyan-400'
@@ -488,12 +486,10 @@ export const BroadcastControls: React.FC<BroadcastControlsProps> = ({
               />
               <span>
                 {networkProfile === 'gaming_anti_lag'
-                  ? isAntiLagThrottling
-                    ? 'Anti-Ping (Atuando)'
-                    : 'Anti-Ping'
+                  ? 'Anti-Ping'
                   : networkProfile === 'balanced'
-                  ? '12 Mbps'
-                  : 'LAN Max'}
+                  ? 'Fluido 18M'
+                  : 'Máxima'}
               </span>
             </button>
           )}
@@ -552,29 +548,29 @@ export const BroadcastControls: React.FC<BroadcastControlsProps> = ({
           </div>
 
           <p className="text-[11px] text-neutral-300 leading-relaxed">
-            Controla o upload total dividido entre todos os amigos assistindo, envia vídeo com prioridade baixa no roteador/Wi-Fi (para pacotes do jogo passarem sempre na frente) e reduz automaticamente o bitrate se o ping subir.
+            Divide o teto total de upload entre os amigos assistindo com 60 FPS travados (sem mexer na resolução durante o jogo e sem engasgar o NVENC/GPU), evitando saturação da fila do roteador.
           </p>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
             {(
               [
                 {
-                  id: 'gaming_anti_lag' as const,
-                  title: 'Anti-Ping Jogos (Padrão)',
-                  cap: 'Teto total 6 Mbps · Auto',
-                  desc: 'Ideal jogando online (CS2, Valorant, LoL, etc.). Mantém ping estável mesmo com vários amigos na sala.',
+                  id: 'balanced' as const,
+                  title: 'Fluido + Anti-Ping (Padrão)',
+                  cap: 'Teto total 18 Mbps · 60 FPS',
+                  desc: '1080p60 nítido e liso sem travar o FPS dos jogos nem estourar o upload com vários amigos na sala.',
                 },
                 {
-                  id: 'balanced' as const,
-                  title: 'Balanceado',
-                  cap: 'Teto total 12 Mbps · Auto',
-                  desc: 'Mais nitidez em 1080p/1440p para conexões fibra com bom upload, ainda protegendo contra picos de ping.',
+                  id: 'gaming_anti_lag' as const,
+                  title: 'Anti-Ping Extremo',
+                  cap: 'Teto total 10 Mbps · Prioridade Baixa',
+                  desc: 'Para internet com upload mais baixo, Wi-Fi ou 4G. Prioriza o ping do jogo acima do bitrate do vídeo.',
                 },
                 {
                   id: 'lan_max' as const,
-                  title: 'Máxima / LAN',
-                  cap: 'Teto total 30 Mbps',
-                  desc: 'Qualidade máxima sem redução automática (recomendado para assistir filmes ou rede local/fibra simétrica).',
+                  title: 'Qualidade Máxima',
+                  cap: 'Teto total 45 Mbps · Sem Limite',
+                  desc: 'Bitrate máximo (até 14 Mbps em 1080p60 / 25 Mbps em 1440p60) para fibra simétrica ou rede local.',
                 },
               ]
             ).map((opt) => {
