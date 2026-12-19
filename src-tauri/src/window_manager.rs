@@ -15,7 +15,7 @@ pub struct WindowInfo {
 pub fn enumerate_windows() -> Vec<WindowInfo> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
-    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM};
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     use windows::Win32::System::ProcessStatus::GetProcessImageFileNameW;
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
@@ -99,6 +99,7 @@ pub fn enumerate_windows() -> Vec<WindowInfo> {
                     }
                 }
             }
+            let _ = CloseHandle(handle);
         }
 
         list.push(WindowInfo {
@@ -213,8 +214,7 @@ pub fn force_restore_and_check_offscreen_win32(_raw_hwnd: isize, _force_unminimi
 
 /// Otimiza o processo do DisCrab para manter fluidez em segundo plano sem competir com jogos:
 /// 1. Mantém prioridade NORMAL_PRIORITY_CLASS para JAMAIS roubar fatias de CPU/rede do jogo em primeiro plano.
-/// 2. Desativa o EcoQoS / Efficiency Mode do Windows 10/11 (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED` e `IGNORE_TIMER_RESOLUTION`).
-/// 3. Solicita resolução de timer de 1ms no kernel (`timeBeginPeriod(1)`) para evitar quedas de FPS em background.
+/// 2. Desativa apenas o EcoQoS / Efficiency Mode do Windows 10/11 para não derrubar o encoder WebRTC em segundo plano.
 #[cfg(windows)]
 pub fn optimize_process_for_fullscreen_streaming() {
     use windows::Win32::System::Threading::{
@@ -223,33 +223,15 @@ pub fn optimize_process_for_fullscreen_streaming() {
         PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
     };
 
-    #[link(name = "winmm")]
-    extern "system" {
-        fn timeBeginPeriod(uPeriod: u32) -> u32;
-    }
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn SetThreadExecutionState(esFlags: u32) -> u32;
-    }
-
-    const PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION_FLAG: u32 = 0x4;
-    const ES_CONTINUOUS_FLAG: u32 = 0x80000000;
-    const ES_SYSTEM_REQUIRED_FLAG: u32 = 0x00000001;
-    const ES_DISPLAY_REQUIRED_FLAG: u32 = 0x00000002;
-
     unsafe {
-        let _ = timeBeginPeriod(1);
-
         let proc = GetCurrentProcess();
         // Mantém prioridade normal para nunca preemptar threads de rede/renderização de jogos online
         let _ = SetPriorityClass(proc, NORMAL_PRIORITY_CLASS);
 
-        // Desativa apenas o EcoQoS (Efficiency Mode) em background para não cair para 15 FPS
+        // Desativa apenas o EcoQoS (Efficiency Mode) em background para não derrubar o encoder WebRTC
         let power_state = PROCESS_POWER_THROTTLING_STATE {
             Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED
-                | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION_FLAG,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
             StateMask: 0,
         };
         let _ = SetProcessInformation(
@@ -257,10 +239,6 @@ pub fn optimize_process_for_fullscreen_streaming() {
             ProcessPowerThrottling,
             &power_state as *const _ as *const std::ffi::c_void,
             std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
-        );
-
-        let _ = SetThreadExecutionState(
-            ES_CONTINUOUS_FLAG | ES_SYSTEM_REQUIRED_FLAG | ES_DISPLAY_REQUIRED_FLAG,
         );
     }
 }
@@ -375,9 +353,7 @@ impl AntiBlackScreenKeeper {
                 #[cfg(windows)]
                 {
                     use windows::Win32::Foundation::{COLORREF, HWND, RECT};
-                    use windows::Win32::Graphics::Dwm::{
-                        DwmFlush, DwmSetWindowAttribute, DWMWINDOWATTRIBUTE,
-                    };
+                    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
                     use windows::Win32::UI::WindowsAndMessaging::{
                         CreateWindowExW, DestroyWindow, DispatchMessageW, GetWindowRect, IsWindow,
                         PeekMessageW, SetLayeredWindowAttributes, SetWindowPos, ShowWindow,
@@ -396,10 +372,8 @@ impl AntiBlackScreenKeeper {
                     const ES_SYSTEM_REQUIRED_FLAG: u32 = 0x00000001;
                     const ES_DISPLAY_REQUIRED_FLAG: u32 = 0x00000002;
 
-                    optimize_process_for_fullscreen_streaming();
-
                     unsafe {
-                        // Cria o pino DWM invisível de 2x2 pixels (click-through, sem foco, sem ícone na barra)
+                        // Cria o pino DWM invisível de 2x2 pixels (opt-in exclusivo para navegadores DRM)
                         let pin_hwnd = CreateWindowExW(
                             WS_EX_TOPMOST
                                 | WS_EX_TRANSPARENT
@@ -421,12 +395,19 @@ impl AntiBlackScreenKeeper {
                         .unwrap_or(HWND(std::ptr::null_mut()));
 
                         if !pin_hwnd.0.is_null() {
-                            // Exclui da captura WGC se suportado, mantendo apenas o bloqueio de promoção MPO no DWM
                             let _ = SetLayeredWindowAttributes(pin_hwnd, COLORREF(0), 1, LWA_ALPHA);
                             let _ = ShowWindow(pin_hwnd, SW_SHOWNOACTIVATE);
                         }
 
-                        let mut alpha_toggle: u8 = 1;
+                        let _ = SetThreadExecutionState(
+                            ES_CONTINUOUS_FLAG
+                                | ES_SYSTEM_REQUIRED_FLAG
+                                | ES_DISPLAY_REQUIRED_FLAG,
+                        );
+
+                        let mut last_pin_x: i32 = i32::MIN;
+                        let mut last_pin_y: i32 = i32::MIN;
+                        let mut last_configured_target: isize = 0;
                         let mut msg = MSG::default();
 
                         while enabled_flag.load(std::sync::atomic::Ordering::SeqCst) {
@@ -437,12 +418,6 @@ impl AntiBlackScreenKeeper {
                                 DispatchMessageW(&msg);
                             }
 
-                            let _ = SetThreadExecutionState(
-                                ES_CONTINUOUS_FLAG
-                                    | ES_SYSTEM_REQUIRED_FLAG
-                                    | ES_DISPLAY_REQUIRED_FLAG,
-                            );
-
                             let current_target =
                                 target_hwnd_ref.load(std::sync::atomic::Ordering::SeqCst);
 
@@ -452,15 +427,16 @@ impl AntiBlackScreenKeeper {
                             if current_target != 0 {
                                 let target = HWND(current_target as *mut _);
                                 if IsWindow(target).as_bool() {
-                                    // Garante que o DWM nunca suspenda o buffer de captura da janela alvo
-                                    let disable_iconic: i32 = 0;
-                                    // DWMWA_FORCE_ICONIC_REPRESENTATION = 7
-                                    let _ = DwmSetWindowAttribute(
-                                        target,
-                                        DWMWINDOWATTRIBUTE(7),
-                                        &disable_iconic as *const _ as *const _,
-                                        std::mem::size_of::<i32>() as u32,
-                                    );
+                                    if current_target != last_configured_target {
+                                        let disable_iconic: i32 = 0;
+                                        let _ = DwmSetWindowAttribute(
+                                            target,
+                                            DWMWINDOWATTRIBUTE(7),
+                                            &disable_iconic as *const _ as *const _,
+                                            std::mem::size_of::<i32>() as u32,
+                                        );
+                                        last_configured_target = current_target;
+                                    }
 
                                     let mut rect = RECT::default();
                                     if GetWindowRect(target, &mut rect).is_ok() {
@@ -473,14 +449,10 @@ impl AntiBlackScreenKeeper {
                                 }
                             }
 
-                            if !pin_hwnd.0.is_null() && IsWindow(pin_hwnd).as_bool() {
-                                alpha_toggle = if alpha_toggle == 1 { 2 } else { 1 };
-                                let _ = SetLayeredWindowAttributes(
-                                    pin_hwnd,
-                                    COLORREF(0),
-                                    alpha_toggle,
-                                    LWA_ALPHA,
-                                );
+                            if !pin_hwnd.0.is_null()
+                                && IsWindow(pin_hwnd).as_bool()
+                                && (pin_x != last_pin_x || pin_y != last_pin_y)
+                            {
                                 let _ = SetWindowPos(
                                     pin_hwnd,
                                     HWND_TOPMOST,
@@ -490,17 +462,19 @@ impl AntiBlackScreenKeeper {
                                     2,
                                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
                                 );
+                                last_pin_x = pin_x;
+                                last_pin_y = pin_y;
                             }
 
-                            let _ = DwmFlush();
-
-                            for _ in 0..4 {
+                            for _ in 0..10 {
                                 if !enabled_flag.load(std::sync::atomic::Ordering::SeqCst) {
                                     break;
                                 }
-                                std::thread::sleep(std::time::Duration::from_millis(60));
+                                std::thread::sleep(std::time::Duration::from_millis(100));
                             }
                         }
+
+                        let _ = SetThreadExecutionState(ES_CONTINUOUS_FLAG);
 
                         if !pin_hwnd.0.is_null() && IsWindow(pin_hwnd).as_bool() {
                             let _ = DestroyWindow(pin_hwnd);

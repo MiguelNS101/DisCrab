@@ -169,11 +169,16 @@ function MainAppWorkspace() {
 
   // Abre ou foca imediatamente uma nova janela real do Sistema Operacional (permitindo arrastar para outro monitor)
   const openPopup = (streamId: string, title = 'DisCrab Live', userName = nickname) => {
-    openExternalStreamWindowSync(streamId, title, userName);
     setActivePopups((prev) => ({
       ...prev,
       [streamId]: true,
     }));
+    openExternalStreamWindowSync(streamId, title, userName, () => {
+      setActivePopups((prev) => ({
+        ...prev,
+        [streamId]: false,
+      }));
+    });
   };
 
   const closePopup = (streamId: string) => {
@@ -387,9 +392,23 @@ function MainAppWorkspace() {
     setSelectedWindow(detectedWindow);
   }, [detectedWindow]);
 
-  // Atualiza resolução, escala, bitrate e FPS em tempo real durante a transmissão ativa
+  // Atualiza resolução, escala, bitrate e FPS em tempo real apenas quando alterados durante transmissão ativa
+  const prevStreamQualityRef = useRef<{
+    resolution: '720p' | '1080p' | '1440p';
+    fps: 30 | 60;
+    wasSharing: boolean;
+  }>({ resolution, fps, wasSharing: false });
+
   useEffect(() => {
-    if (isScreenSharing) {
+    const prev = prevStreamQualityRef.current;
+    const qualityChangedWhileSharing =
+      isScreenSharing &&
+      prev.wasSharing &&
+      (prev.resolution !== resolution || prev.fps !== fps);
+
+    prevStreamQualityRef.current = { resolution, fps, wasSharing: isScreenSharing };
+
+    if (qualityChangedWhileSharing) {
       updateStreamQuality(resolution, fps).catch((err) =>
         console.warn('[App] Erro ao atualizar qualidade da transmissão em tempo real:', err)
       );

@@ -250,6 +250,8 @@ export class WasapiAudioBridge {
   private keepAliveGain: GainNode | null = null;
   private nextPlayTimeByPid: Map<number, number> = new Map();
   private scheduledNodesByPid: Map<number, Set<AudioBufferSourceNode>> = new Map();
+  private decodeScratchBuffer: ArrayBuffer | null = null;
+  private decodeScratchU8: Uint8Array | null = null;
 
   /**
    * Inicializa o AudioContext e a cadeia de nós de forma 100% síncrona para que
@@ -308,6 +310,10 @@ export class WasapiAudioBridge {
     if (ctx.state === 'suspended') {
       ctx.resume().catch(() => {});
     }
+    this.clearScheduledNodes();
+  }
+
+  private clearScheduledNodes(): void {
     for (const [, nodes] of this.scheduledNodesByPid.entries()) {
       nodes.forEach((n) => {
         try {
@@ -318,6 +324,17 @@ export class WasapiAudioBridge {
     }
     this.scheduledNodesByPid.clear();
     this.nextPlayTimeByPid.clear();
+  }
+
+  /**
+   * Suspende o AudioContext quando não há transmissão ativa para liberar
+   * completamente a thread de áudio do sistema operacional (0% CPU em espera).
+   */
+  public suspend(): void {
+    this.clearScheduledNodes();
+    if (this.audioCtx && this.audioCtx.state === 'running') {
+      this.audioCtx.suspend().catch(() => {});
+    }
   }
 
   /**
@@ -481,17 +498,20 @@ export class WasapiAudioBridge {
         bitsPerSample === 32 ? Math.floor(len / 4) * 4 : Math.floor(len / 2) * 2;
       if (alignedLength === 0) return;
 
-      const buffer = new ArrayBuffer(alignedLength);
-      const u8View = new Uint8Array(buffer);
+      if (!this.decodeScratchBuffer || this.decodeScratchBuffer.byteLength < alignedLength) {
+        this.decodeScratchBuffer = new ArrayBuffer(Math.max(alignedLength, 16384));
+        this.decodeScratchU8 = new Uint8Array(this.decodeScratchBuffer);
+      }
+      const u8View = this.decodeScratchU8!;
       for (let i = 0; i < alignedLength; i++) {
         u8View[i] = binaryStr.charCodeAt(i);
       }
 
       if (bitsPerSample === 32) {
-        const floatView = new Float32Array(buffer);
+        const floatView = new Float32Array(this.decodeScratchBuffer, 0, alignedLength / 4);
         this.feedPcmChunk(floatView, channels, sampleRate, pid);
       } else {
-        const int16View = new Int16Array(buffer);
+        const int16View = new Int16Array(this.decodeScratchBuffer, 0, alignedLength / 2);
         this.feedPcmChunk(int16View, channels, sampleRate, pid);
       }
     } catch (err) {
@@ -506,7 +526,7 @@ export class WasapiAudioBridge {
   }
 
   public close(): void {
-    this.resetClock();
+    this.clearScheduledNodes();
     try {
       this.keepAliveOsc?.stop();
       this.keepAliveOsc?.disconnect();
@@ -521,6 +541,8 @@ export class WasapiAudioBridge {
     }
     this.destinationNode = null;
     this.gainNode = null;
+    this.decodeScratchBuffer = null;
+    this.decodeScratchU8 = null;
   }
 }
 

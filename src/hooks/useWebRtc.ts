@@ -315,7 +315,6 @@ export function useWebRtc(): UseWebRtcReturn {
       },
     });
 
-    engine.startPerformanceMonitoring();
     engineRef.current = engine;
     return engine;
   }, []);

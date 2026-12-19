@@ -233,6 +233,7 @@ struct AsyncOperationVtbl {
 }
 
 #[cfg(windows)]
+#[repr(C)]
 #[allow(dead_code)]
 struct CompletionHandlerData {
     vtbl: &'static CompletionHandlerVtbl,
@@ -316,7 +317,7 @@ unsafe fn activate_process_loopback_client(
     loopback_mode: u32,
 ) -> Result<windows::Win32::Media::Audio::IAudioClient, String> {
     use windows::core::Interface;
-    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Foundation::{CloseHandle, FreeLibrary};
     use windows::Win32::Media::Audio::IAudioClient;
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
@@ -324,15 +325,25 @@ unsafe fn activate_process_loopback_client(
     let mmdevapi = LoadLibraryW(windows::core::w!("mmdevapi.dll"))
         .map_err(|e| format!("Falha ao carregar mmdevapi.dll: {}", e))?;
 
-    let proc = GetProcAddress(mmdevapi, windows::core::s!("ActivateAudioInterfaceAsync"))
-        .ok_or_else(|| {
-            "ActivateAudioInterfaceAsync não suportado nesta versão do Windows".to_string()
-        })?;
+    let proc = match GetProcAddress(mmdevapi, windows::core::s!("ActivateAudioInterfaceAsync")) {
+        Some(p) => p,
+        None => {
+            let _ = FreeLibrary(mmdevapi);
+            return Err(
+                "ActivateAudioInterfaceAsync não suportado nesta versão do Windows".to_string(),
+            );
+        }
+    };
 
     let activate_fn: ActivateAudioInterfaceAsyncFn = std::mem::transmute(proc);
 
-    let event =
-        CreateEventW(None, false, false, None).map_err(|e| format!("CreateEventW falhou: {}", e))?;
+    let event = match CreateEventW(None, false, false, None) {
+        Ok(ev) => ev,
+        Err(e) => {
+            let _ = FreeLibrary(mmdevapi);
+            return Err(format!("CreateEventW falhou: {}", e));
+        }
+    };
 
     let handler_data = std::sync::Arc::new(CompletionHandlerData {
         vtbl: &COMPLETION_VTBL,
@@ -372,7 +383,12 @@ unsafe fn activate_process_loopback_client(
     );
 
     if hr.0 != 0 {
+        if !async_op.is_null() {
+            let op_vtable = *(async_op as *mut *const AsyncOperationVtbl);
+            let _ = ((*op_vtable).Release)(async_op);
+        }
         let _ = CloseHandle(event);
+        let _ = FreeLibrary(mmdevapi);
         return Err(format!(
             "ActivateAudioInterfaceAsync falhou com HRESULT 0x{:08X}",
             hr.0
@@ -381,7 +397,12 @@ unsafe fn activate_process_loopback_client(
 
     // Aguarda conclusão assíncrona da ativação (timeout de 3.5 segundos)
     let wait_res = WaitForSingleObject(event, 3500);
+    if !async_op.is_null() {
+        let op_vtable = *(async_op as *mut *const AsyncOperationVtbl);
+        let _ = ((*op_vtable).Release)(async_op);
+    }
     let _ = CloseHandle(event);
+    let _ = FreeLibrary(mmdevapi);
 
     if wait_res == windows::Win32::Foundation::WAIT_OBJECT_0 {
         let mut lock = handler_data.result.lock().unwrap();
@@ -480,11 +501,11 @@ fn run_wasapi_capture_loop(
     };
     use windows::Win32::System::Threading::{
         CreateEventW, GetCurrentThread, SetThreadPriority, WaitForSingleObject,
-        THREAD_PRIORITY_HIGHEST,
+        THREAD_PRIORITY_ABOVE_NORMAL,
     };
 
     unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 
         CoInitializeEx(None, COINIT_MULTITHREADED)
             .ok()
@@ -616,13 +637,42 @@ fn run_wasapi_capture_loop(
         );
 
         let bytes_per_frame = (channels as usize) * ((bits_per_sample as usize) / 8);
-        // Agrupa pacotes a cada ~20ms (50 pacotes/s) para estabilidade IPC com baixa latência
-        let batch_threshold_bytes = ((sample_rate as usize) / 50) * bytes_per_frame;
+        // Agrupa pacotes a cada ~30ms (~33 pacotes/s) reduzindo 34% do overhead de IPC/Base64/GC mantendo baixa latência
+        let batch_threshold_bytes = ((sample_rate as usize) / 33) * bytes_per_frame;
         let mut accumulated_bytes = Vec::with_capacity(batch_threshold_bytes * 2);
+        let mut batch_has_signal = false;
+        let mut consecutive_silent_batches: u32 = 0;
+
+        let flush_batch = |buf: &mut Vec<u8>,
+                           has_sig: &mut bool,
+                           silent_count: &mut u32| {
+            if buf.is_empty() {
+                return;
+            }
+            if *has_sig {
+                *silent_count = 0;
+            } else {
+                *silent_count = silent_count.saturating_add(1);
+                // Após 5 pacotes silenciosos (~150ms de cauda), pausa emissão IPC para 0% CPU/RAM em silêncio
+                if *silent_count > 5 {
+                    buf.clear();
+                    return;
+                }
+            }
+            let packet = PcmAudioPacket {
+                pid,
+                sample_rate,
+                channels,
+                bits_per_sample,
+                pcm_data: std::mem::replace(buf, Vec::with_capacity(batch_threshold_bytes * 2)),
+            };
+            *has_sig = false;
+            let _ = sender.send(packet);
+        };
 
         // 6. Loop contínuo de captura e transmissão PCM
         while running.load(Ordering::SeqCst) {
-            let wait_res = WaitForSingleObject(event_handle, 20);
+            let wait_res = WaitForSingleObject(event_handle, 30);
             if wait_res == WAIT_OBJECT_0 {
                 let mut read_any = false;
                 loop {
@@ -645,48 +695,43 @@ fn run_wasapi_capture_loop(
                     read_any = true;
                     let total_bytes = (num_frames_read as usize) * bytes_per_frame;
                     if (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null() {
-                        accumulated_bytes.resize(accumulated_bytes.len() + total_bytes, 0);
+                        if consecutive_silent_batches <= 5 || batch_has_signal {
+                            accumulated_bytes.resize(accumulated_bytes.len() + total_bytes, 0);
+                        }
                     } else {
                         let slice = std::slice::from_raw_parts(data_ptr, total_bytes);
-                        accumulated_bytes.extend_from_slice(slice);
+                        if !batch_has_signal && slice.iter().any(|&b| b != 0) {
+                            batch_has_signal = true;
+                        }
+                        if batch_has_signal || consecutive_silent_batches <= 5 {
+                            accumulated_bytes.extend_from_slice(slice);
+                        }
                     };
 
                     let _ = capture_client.ReleaseBuffer(num_frames_read);
 
                     if accumulated_bytes.len() >= batch_threshold_bytes {
-                        let packet = PcmAudioPacket {
-                            pid,
-                            sample_rate,
-                            channels,
-                            bits_per_sample,
-                            pcm_data: std::mem::replace(
-                                &mut accumulated_bytes,
-                                Vec::with_capacity(batch_threshold_bytes * 2),
-                            ),
-                        };
-                        let _ = sender.send(packet);
+                        flush_batch(
+                            &mut accumulated_bytes,
+                            &mut batch_has_signal,
+                            &mut consecutive_silent_batches,
+                        );
                     }
                 }
 
                 if !read_any && !accumulated_bytes.is_empty() {
-                    let packet = PcmAudioPacket {
-                        pid,
-                        sample_rate,
-                        channels,
-                        bits_per_sample,
-                        pcm_data: std::mem::take(&mut accumulated_bytes),
-                    };
-                    let _ = sender.send(packet);
+                    flush_batch(
+                        &mut accumulated_bytes,
+                        &mut batch_has_signal,
+                        &mut consecutive_silent_batches,
+                    );
                 }
             } else if !accumulated_bytes.is_empty() {
-                let packet = PcmAudioPacket {
-                    pid,
-                    sample_rate,
-                    channels,
-                    bits_per_sample,
-                    pcm_data: std::mem::take(&mut accumulated_bytes),
-                };
-                let _ = sender.send(packet);
+                flush_batch(
+                    &mut accumulated_bytes,
+                    &mut batch_has_signal,
+                    &mut consecutive_silent_batches,
+                );
             }
         }
 

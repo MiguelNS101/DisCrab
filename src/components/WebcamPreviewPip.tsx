@@ -54,14 +54,32 @@ export const WebcamPreviewPip: React.FC<WebcamPreviewPipProps> = ({
 
   useEffect(() => {
     const el = videoRef.current;
-    if (el && stream) {
+    if (!el || !stream || isMinimized) return;
+
+    if (el.srcObject !== stream) {
       el.srcObject = stream;
-      el.muted = true; // Mudo localmente para prevenir microfonia/eco
+    }
+    el.muted = true; // Mudo localmente para prevenir microfonia/eco
+    if (!document.hidden) {
       el.play().catch((err) => {
         console.warn('[WebcamPreviewPip] Autoplay restrito:', err);
       });
     }
-  }, [stream]);
+
+    const handleVisibility = () => {
+      if (document.hidden) {
+        try {
+          el.pause();
+        } catch {}
+      } else {
+        el.play().catch(() => {});
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [stream, isMinimized]);
 
   const handleMouseDown = (e: React.MouseEvent) => {
     if ((e.target as HTMLElement).closest('button')) return;
@@ -109,9 +127,9 @@ export const WebcamPreviewPip: React.FC<WebcamPreviewPipProps> = ({
       style={{
         transform: `translate(${position.x}px, ${position.y}px)`,
       }}
-      className={`fixed bottom-5 right-5 z-40 transition-shadow ${widthClass} select-none shadow-2xl rounded-xl bg-neutral-900/95 border ${
+      className={`fixed bottom-5 right-5 z-40 transition-shadow ${widthClass} select-none shadow-2xl rounded-xl bg-neutral-900 border ${
         sourceKind === 'capture_card' ? 'border-emerald-500/50' : 'border-indigo-500/50'
-      } backdrop-blur-md overflow-hidden`}
+      } overflow-hidden`}
     >
       {/* Barra de Título / Handle de Arraste */}
       <div
@@ -202,10 +220,10 @@ export const WebcamPreviewPip: React.FC<WebcamPreviewPipProps> = ({
 
           {/* Overlay Inferior */}
           <div className="absolute bottom-2 left-2 right-2 flex items-center justify-between text-[10px] font-mono pointer-events-none">
-            <span className="bg-neutral-950/80 backdrop-blur px-2 py-0.5 rounded text-neutral-300 border border-neutral-800">
+            <span className="bg-neutral-950/90 px-2 py-0.5 rounded text-neutral-300 border border-neutral-800">
               {nickname} (Você)
             </span>
-            <span className="bg-indigo-950/80 backdrop-blur px-1.5 py-0.5 rounded text-indigo-300 border border-indigo-800 flex items-center gap-1">
+            <span className="bg-indigo-950/90 px-1.5 py-0.5 rounded text-indigo-300 border border-indigo-800 flex items-center gap-1">
               {sourceKind === 'capture_card' ? (
                 <Tv className="w-3 h-3 text-emerald-400" />
               ) : (

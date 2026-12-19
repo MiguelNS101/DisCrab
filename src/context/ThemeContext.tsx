@@ -58,7 +58,7 @@ export const THEME_PRESETS: ThemePreset[] = [
       cardRadius: 12,
       buttonRadius: 8,
       borderWidth: 1,
-      glassBlur: 12,
+      glassBlur: 0,
       uiScale: 100,
       buttonStyle: 'gradient',
       buttonSize: 'normal',
@@ -83,7 +83,7 @@ export const THEME_PRESETS: ThemePreset[] = [
       cardRadius: 8,
       buttonRadius: 6,
       borderWidth: 1,
-      glassBlur: 16,
+      glassBlur: 0,
       uiScale: 100,
       buttonStyle: 'neon',
       buttonSize: 'normal',
@@ -108,7 +108,7 @@ export const THEME_PRESETS: ThemePreset[] = [
       cardRadius: 4,
       buttonRadius: 4,
       borderWidth: 1,
-      glassBlur: 10,
+      glassBlur: 0,
       uiScale: 100,
       buttonStyle: 'brutalist',
       buttonSize: 'normal',
@@ -133,7 +133,7 @@ export const THEME_PRESETS: ThemePreset[] = [
       cardRadius: 6,
       buttonRadius: 4,
       borderWidth: 1,
-      glassBlur: 8,
+      glassBlur: 0,
       uiScale: 98,
       buttonStyle: 'outline',
       buttonSize: 'compact',
@@ -158,7 +158,7 @@ export const THEME_PRESETS: ThemePreset[] = [
       cardRadius: 18,
       buttonRadius: 999,
       borderWidth: 1,
-      glassBlur: 18,
+      glassBlur: 0,
       uiScale: 100,
       buttonStyle: 'glass',
       buttonSize: 'normal',
@@ -183,7 +183,7 @@ export const THEME_PRESETS: ThemePreset[] = [
       cardRadius: 10,
       buttonRadius: 8,
       borderWidth: 1,
-      glassBlur: 12,
+      glassBlur: 0,
       uiScale: 100,
       buttonStyle: 'solid',
       buttonSize: 'normal',
@@ -465,16 +465,20 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       .sc-container-width {
         max-width: ${maxWValue} !important;
       }
-      /* Superfícies & Cards */
+      /* Superfícies & Cards (backdrop-filter só quando explicitamente configurado > 0 para manter 0% sobrecarga GPU em jogos) */
       .sc-card,
       .bg-neutral-900\\/90,
       .bg-neutral-900\\/80,
       .bg-neutral-900 {
-        background-color: rgba(var(--sc-bg-surface-rgb), 0.92) !important;
+        background-color: rgba(var(--sc-bg-surface-rgb), 0.94) !important;
         border-color: var(--sc-border-color) !important;
         border-width: var(--sc-border-width) !important;
         border-radius: var(--sc-card-radius) !important;
-        backdrop-filter: blur(var(--sc-glass-blur)) !important;
+      }
+      ${
+        theme.glassBlur > 0
+          ? `.sc-card { backdrop-filter: blur(var(--sc-glass-blur)) !important; }`
+          : ''
       }
       /* Inputs & Fundos Elevados */
       .sc-input,

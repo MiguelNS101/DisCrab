@@ -81,6 +81,9 @@ impl ScreenCapturerService {
 
     pub fn stop(&self) {
         self.running.store(false, Ordering::SeqCst);
+        if let Ok(mut slot) = self.latest_frame.lock() {
+            *slot = None;
+        }
     }
 
     pub fn get_latest_frame(&self) -> Option<CapturedVideoFrame> {

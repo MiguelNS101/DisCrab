@@ -51,12 +51,12 @@ export const Header: React.FC<HeaderProps> = ({
 }) => {
   const [memoryMb, setMemoryMb] = useState<number>(38.4);
   const [internalUpdaterOpen, setInternalUpdaterOpen] = useState<boolean>(false);
-  const [currentVersion, setCurrentVersion] = useState<string>('1.2.3');
+  const [currentVersion, setCurrentVersion] = useState<string>('1.2.4');
   const [hasUpdateAvailable, setHasUpdateAvailable] = useState<boolean>(() =>
     Boolean(
       startupCachedResult?.has_update &&
         isStrictlyNewerVersion(
-          startupCachedResult.current_version || '1.2.3',
+          startupCachedResult.current_version || '1.2.4',
           startupCachedResult.latest_version
         )
     )
@@ -79,7 +79,7 @@ export const Header: React.FC<HeaderProps> = ({
 
   const handleUpdateDetected = useCallback(
     (hasUpdate: boolean, tag?: string, result?: UpdateCheckResult) => {
-      const effectiveCur = result?.current_version || currentVersion || '1.2.3';
+      const effectiveCur = result?.current_version || currentVersion || '1.2.4';
       const effectiveLat = tag || result?.latest_version || '';
       const verifiedNewer = Boolean(
         hasUpdate && effectiveLat && isStrictlyNewerVersion(effectiveCur, effectiveLat)
@@ -103,20 +103,21 @@ export const Header: React.FC<HeaderProps> = ({
     [currentVersion]
   );
 
-  // Monitoramento em tempo real da memória do processo
+  // Monitoramento leve da memória do processo (5s, pausado em segundo plano)
   useEffect(() => {
     let isMounted = true;
     const fetchMemory = async () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       try {
         const mem = await getProcessMemory();
         if (isMounted && mem > 0) {
-          setMemoryMb(mem);
+          setMemoryMb((prev) => (Math.round(prev) === Math.round(mem) ? prev : mem));
         }
       } catch (_) {}
     };
 
     fetchMemory();
-    const interval = setInterval(fetchMemory, 2000);
+    const interval = setInterval(fetchMemory, 5000);
     return () => {
       isMounted = false;
       clearInterval(interval);
@@ -144,7 +145,7 @@ export const Header: React.FC<HeaderProps> = ({
         .then((res) => {
           const verifiedNewer = Boolean(
             res.has_update &&
-              isStrictlyNewerVersion(res.current_version || '1.2.3', res.latest_version)
+              isStrictlyNewerVersion(res.current_version || '1.2.4', res.latest_version)
           );
           res.has_update = verifiedNewer;
           startupCachedResult = res;
@@ -188,7 +189,7 @@ export const Header: React.FC<HeaderProps> = ({
       const verifiedNewer = Boolean(
         startupCachedResult.has_update &&
           isStrictlyNewerVersion(
-            startupCachedResult.current_version || '1.2.3',
+            startupCachedResult.current_version || '1.2.4',
             startupCachedResult.latest_version
           )
       );

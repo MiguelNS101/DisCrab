@@ -76,8 +76,8 @@ export const StreamGrid: React.FC<StreamGridProps> = ({
 
                   {/* Badges Overlay */}
                   <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5">
-                    <span className="text-[10px] font-mono font-bold bg-neutral-950/80 backdrop-blur border border-neutral-800 px-2 py-0.5 rounded text-white flex items-center gap-1.5">
-                      <span className="w-2 h-2 rounded-full bg-red-500 animate-pulse" />
+                    <span className="text-[10px] font-mono font-bold bg-neutral-950/90 border border-neutral-800 px-2 py-0.5 rounded text-white flex items-center gap-1.5">
+                      <span className="w-2 h-2 rounded-full bg-red-500" />
                       {stream.user_name}
                     </span>
                     {stream.isolated_audio && (

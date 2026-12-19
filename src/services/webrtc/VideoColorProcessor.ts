@@ -307,6 +307,8 @@ export class VideoColorProcessor {
   private rafHandle: number | null = null;
   private fallbackInterval: ReturnType<typeof setInterval> | null = null;
   private lastDrawTs = 0;
+  private allocatedTexWidth = 0;
+  private allocatedTexHeight = 0;
 
   constructor(
     rawVideoTrack: MediaStreamTrack,
@@ -506,7 +508,13 @@ export class VideoColorProcessor {
 
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, texture);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.videoEl);
+      if (this.allocatedTexWidth !== vw || this.allocatedTexHeight !== vh) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.videoEl);
+        this.allocatedTexWidth = vw;
+        this.allocatedTexHeight = vh;
+      } else {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, this.videoEl);
+      }
 
       gl.uniform1f(uBrightness, this.settings.brightness / 100);
       gl.uniform1f(uContrast, this.settings.contrast / 100);
@@ -552,10 +560,10 @@ export class VideoColorProcessor {
       if (this.videoEl.paused && this.videoEl.srcObject) {
         this.videoEl.play().catch(() => {});
       }
-      if (performance.now() - this.lastDrawTs > frameIntervalMs * 2) {
+      if (performance.now() - this.lastDrawTs > Math.max(200, frameIntervalMs * 4)) {
         this.drawFrame();
       }
-    }, Math.max(33, frameIntervalMs));
+    }, 250);
   }
 
   public updateSettings(next: VideoColorSettings): void {

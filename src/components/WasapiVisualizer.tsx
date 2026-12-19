@@ -21,15 +21,16 @@ export const WasapiVisualizer: React.FC<WasapiVisualizerProps> = ({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    let animId: number;
-    let phase = 0;
+    const width = canvas.width;
+    const height = canvas.height;
+    const active = Boolean(isBroadcasting && isolateAudio && selectedWindow);
 
-    const render = () => {
-      const width = canvas.width;
-      const height = canvas.height;
-      ctx.clearRect(0, 0, width, height);
+    const cachedGrad = ctx.createLinearGradient(0, height, 0, 10);
+    cachedGrad.addColorStop(0, '#06b6d4');
+    cachedGrad.addColorStop(0.7, '#6366f1');
+    cachedGrad.addColorStop(1, '#a855f7');
 
-      // Fundo escuro com grid sutil
+    const drawGrid = () => {
       ctx.fillStyle = '#0a0a0c';
       ctx.fillRect(0, 0, width, height);
 
@@ -41,55 +42,53 @@ export const WasapiVisualizer: React.FC<WasapiVisualizerProps> = ({
         ctx.lineTo(x, height);
         ctx.stroke();
       }
+    };
 
-      const active = isBroadcasting && isolateAudio && selectedWindow;
+    if (!active) {
+      drawGrid();
+      ctx.strokeStyle = '#262626';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(0, height / 2);
+      ctx.lineTo(width, height / 2);
+      ctx.stroke();
 
-      if (active) {
-        // Desenha barras de equalizador PCM estilo cyberpunk
-        const bars = 36;
-        const barWidth = Math.floor(width / bars) - 2;
+      ctx.fillStyle = '#525252';
+      ctx.font = '10px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(
+        isolateAudio ? 'Aguardando Início da Transmissão do Processo' : 'Isolamento de Áudio Desativado',
+        width / 2,
+        height / 2 - 8
+      );
+      return;
+    }
 
-        for (let i = 0; i < bars; i++) {
-          const t = phase + i * 0.25;
-          const noise = Math.sin(t * 1.5) * 0.4 + Math.sin(t * 3.7) * 0.3 + 0.3;
-          const barHeight = Math.max(6, noise * (height - 18));
+    let phase = 0;
 
-          const grad = ctx.createLinearGradient(0, height, 0, height - barHeight);
-          grad.addColorStop(0, '#06b6d4'); // cyan
-          grad.addColorStop(0.7, '#6366f1'); // indigo
-          grad.addColorStop(1, '#a855f7'); // purple
+    const render = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      drawGrid();
 
-          ctx.fillStyle = grad;
-          ctx.fillRect(i * (barWidth + 2) + 2, height - barHeight, barWidth, barHeight);
-        }
+      const bars = 36;
+      const barWidth = Math.floor(width / bars) - 2;
+      ctx.fillStyle = cachedGrad;
 
-        phase += 0.08;
-      } else {
-        // Linha de repouso (silêncio)
-        ctx.strokeStyle = '#262626';
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.moveTo(0, height / 2);
-        ctx.lineTo(width, height / 2);
-        ctx.stroke();
-
-        ctx.fillStyle = '#525252';
-        ctx.font = '10px monospace';
-        ctx.textAlign = 'center';
-        ctx.fillText(
-          isolateAudio ? 'Aguardando Início da Transmissão do Processo' : 'Isolamento de Áudio Desativado',
-          width / 2,
-          height / 2 - 8
-        );
+      for (let i = 0; i < bars; i++) {
+        const t = phase + i * 0.25;
+        const noise = Math.sin(t * 1.5) * 0.4 + Math.sin(t * 3.7) * 0.3 + 0.3;
+        const barHeight = Math.max(6, noise * (height - 18));
+        ctx.fillRect(i * (barWidth + 2) + 2, height - barHeight, barWidth, barHeight);
       }
 
-      animId = requestAnimationFrame(render);
+      phase += 0.22;
     };
 
     render();
+    const timer = setInterval(render, 66);
 
     return () => {
-      cancelAnimationFrame(animId);
+      clearInterval(timer);
     };
   }, [isBroadcasting, isolateAudio, selectedWindow]);
 

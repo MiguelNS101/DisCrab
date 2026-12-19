@@ -78,10 +78,12 @@ export const PerformanceDrawer: React.FC<PerformanceDrawerProps> = ({
 
   const isNative = isTauriEnvironment();
 
-  // Monitoramento contínuo em tempo real da Memória RAM e Heap
+  // Monitoramento da Memória RAM apenas quando o painel está aberto (evita re-renders e IPC em segundo plano)
   useEffect(() => {
+    if (!isOpen) return;
     let mounted = true;
     const updateMem = async () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       try {
         const mem = await getProcessMemory();
         if (mounted && mem > 0) {
@@ -92,12 +94,12 @@ export const PerformanceDrawer: React.FC<PerformanceDrawerProps> = ({
     };
 
     updateMem();
-    const timer = setInterval(updateMem, 1000);
+    const timer = setInterval(updateMem, 2500);
     return () => {
       mounted = false;
       clearInterval(timer);
     };
-  }, []);
+  }, [isOpen]);
 
   // Último ponto de telemetria P2P em tempo real
   const latestTelemetry: P2PTelemetryPoint =
@@ -140,7 +142,7 @@ export const PerformanceDrawer: React.FC<PerformanceDrawerProps> = ({
       ? logs
       : logs.filter((l) => l.userName.toLowerCase() === filterUser.toLowerCase());
 
-  // Equalizador WASAPI quando aba de áudio estiver aberta
+  // Equalizador WASAPI leve (~15 FPS apenas quando aberto, visível e transmitindo; 0% CPU em repouso)
   useEffect(() => {
     if (!isOpen || activeTab !== 'wasapi') return;
     const canvas = canvasRef.current;
@@ -148,14 +150,16 @@ export const PerformanceDrawer: React.FC<PerformanceDrawerProps> = ({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    let animId: number;
+    const width = canvas.width;
+    const height = canvas.height;
+    const cachedGrad = ctx.createLinearGradient(0, height, 0, 8);
+    cachedGrad.addColorStop(0, '#06b6d4');
+    cachedGrad.addColorStop(0.7, '#6366f1');
+    cachedGrad.addColorStop(1, '#a855f7');
+
     let phase = 0;
 
-    const render = () => {
-      const width = canvas.width;
-      const height = canvas.height;
-      ctx.clearRect(0, 0, width, height);
-
+    const drawBackground = () => {
       ctx.fillStyle = '#0a0a0c';
       ctx.fillRect(0, 0, width, height);
 
@@ -167,47 +171,47 @@ export const PerformanceDrawer: React.FC<PerformanceDrawerProps> = ({
         ctx.lineTo(x, height);
         ctx.stroke();
       }
+    };
 
-      if (isBroadcasting) {
-        const bars = 24;
-        const barWidth = Math.floor(width / bars) - 2;
+    if (!isBroadcasting) {
+      drawBackground();
+      ctx.strokeStyle = '#262626';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(0, height / 2);
+      ctx.lineTo(width, height / 2);
+      ctx.stroke();
 
-        for (let i = 0; i < bars; i++) {
-          const t = phase + i * 0.3;
-          const noise = Math.sin(t * 1.5) * 0.4 + Math.sin(t * 3.7) * 0.3 + 0.3;
-          const barHeight = Math.max(4, noise * (height - 12));
+      ctx.fillStyle = '#525252';
+      ctx.font = '9px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('Aguardando Transmissão de Áudio', width / 2, height / 2 - 6);
+      return;
+    }
 
-          const grad = ctx.createLinearGradient(0, height, 0, height - barHeight);
-          grad.addColorStop(0, '#06b6d4');
-          grad.addColorStop(0.7, '#6366f1');
-          grad.addColorStop(1, '#a855f7');
+    const render = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      drawBackground();
 
-          ctx.fillStyle = grad;
-          ctx.fillRect(i * (barWidth + 2) + 2, height - barHeight, barWidth, barHeight);
-        }
+      const bars = 24;
+      const barWidth = Math.floor(width / bars) - 2;
+      ctx.fillStyle = cachedGrad;
 
-        phase += 0.09;
-      } else {
-        ctx.strokeStyle = '#262626';
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.moveTo(0, height / 2);
-        ctx.lineTo(width, height / 2);
-        ctx.stroke();
-
-        ctx.fillStyle = '#525252';
-        ctx.font = '9px monospace';
-        ctx.textAlign = 'center';
-        ctx.fillText('Aguardando Transmissão de Áudio', width / 2, height / 2 - 6);
+      for (let i = 0; i < bars; i++) {
+        const t = phase + i * 0.3;
+        const noise = Math.sin(t * 1.5) * 0.4 + Math.sin(t * 3.7) * 0.3 + 0.3;
+        const barHeight = Math.max(4, noise * (height - 12));
+        ctx.fillRect(i * (barWidth + 2) + 2, height - barHeight, barWidth, barHeight);
       }
 
-      animId = requestAnimationFrame(render);
+      phase += 0.24;
     };
 
     render();
+    const timer = setInterval(render, 66);
 
     return () => {
-      cancelAnimationFrame(animId);
+      clearInterval(timer);
     };
   }, [isOpen, activeTab, isBroadcasting]);
 

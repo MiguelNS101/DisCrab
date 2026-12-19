@@ -27,6 +27,12 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
+/// Flags WebView2 compartilhadas entre a janela principal e todas as janelas popup nativas.
+/// IMPORTANTE: No Windows (WebView2), todas as janelas que compartilham o mesmo UserDataFolder
+/// DEVEM usar exatamente a mesma string de `additional_browser_args`; caso contrário a 2ª janela
+/// falha com ERROR_INVALID_STATE (0x8007139F), abrindo e fechando instantaneamente.
+const WEBVIEW2_BROWSER_ARGS: &str = "--disable-features=UseEcoQoSForBackgroundProcess,WebRtcHideLocalIpsWithMdns --autoplay-policy=no-user-gesture-required";
+
 /// Estrutura de Retorno ao Criar uma Sala
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomCreationResult {
@@ -678,15 +684,13 @@ async fn open_stream_popup_window(
     state: State<'_, AppState>,
 ) -> Result<String, String> {
     let label = make_popup_window_label(&stream_id);
-    {
-        if let Ok(mut map) = state.popup_windows.lock() {
-            map.insert(label.clone(), stream_id.clone());
-        }
-    }
 
     #[cfg(desktop)]
     {
         if let Some(existing) = app.get_webview_window(&label) {
+            if let Ok(mut map) = state.popup_windows.lock() {
+                map.insert(label.clone(), stream_id.clone());
+            }
             let _ = existing.unminimize();
             let _ = existing.show();
             let _ = existing.set_focus();
@@ -727,9 +731,15 @@ async fn open_stream_popup_window(
         .min_inner_size(420.0, 260.0)
         .resizable(true)
         .decorations(false)
+        .visible(false)
+        .additional_browser_args(WEBVIEW2_BROWSER_ARGS)
         .center()
         .build()
         .map_err(|e| format!("Falha ao abrir nova janela nativa do SO: {}", e))?;
+
+        if let Ok(mut map) = state.popup_windows.lock() {
+            map.insert(label.clone(), stream_id.clone());
+        }
 
         let raw_icon_rgba = include_bytes!("../icons/icon_rgba_64.bin");
         if raw_icon_rgba.len() == 64 * 64 * 4 {
@@ -960,7 +970,7 @@ fn find_window_info(label: String) -> Option<WindowInfo> {
     {
         use std::ffi::OsString;
         use std::os::windows::ffi::OsStringExt;
-        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Foundation::{CloseHandle, HWND};
         use windows::Win32::System::ProcessStatus::GetProcessImageFileNameW;
         use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -1030,6 +1040,7 @@ fn find_window_info(label: String) -> Option<WindowInfo> {
                                     }
                                 }
                             }
+                            let _ = CloseHandle(handle);
                         }
                     }
                     if win_title.is_empty() {
@@ -1230,11 +1241,11 @@ fn try_wake_or_forward_to_running_instance(invite_arg: Option<&str>) -> bool {
 pub fn run() {
     #[cfg(windows)]
     {
-        // Desativa NativeWinOcclusion, EcoQoS e DirectComposition Video Overlays no WebView2
-        // para que Jogos em Tela Cheia e Vídeos em Tela Cheia mantenham 60 FPS cravados na transmissão
+        // Mantém VSync, DirectComposition Hardware Video Overlays e oclusão nativa do Windows ativos
+        // para consumo mínimo de CPU/GPU atrás de jogos em tela cheia, desativando apenas EcoQoS em background.
         std::env::set_var(
             "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-            "--disable-features=DirectCompositionVideoOverlays,UseMultiPlaneFormatForHardwareVideo,CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,ThrottleDisplayNoneAndVisibilityHiddenCrossOriginIframes,UseEcoQoSForBackgroundProcess,WebRtcHideLocalIpsWithMdns --disable-direct-composition-video-overlays --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --autoplay-policy=no-user-gesture-required",
+            WEBVIEW2_BROWSER_ARGS,
         );
         optimize_process_for_fullscreen_streaming();
         heal_layered_browser_windows();
@@ -1406,7 +1417,7 @@ pub fn run() {
                                 data_base64: base64_pcm,
                             };
 
-                            let _ = handle.emit("isolated-audio-chunk", payload);
+                            let _ = handle.emit_to("main", "isolated-audio-chunk", payload);
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                             continue;

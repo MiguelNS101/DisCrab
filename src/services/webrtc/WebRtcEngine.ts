@@ -253,6 +253,42 @@ export interface PeerNetworkStats {
   health: 'excellent' | 'good' | 'warning' | 'poor' | 'offline'; // Diagnóstico de saúde P2P
 }
 
+/**
+ * Evita re-renderizar toda a árvore React da aplicação quando as métricas de rede
+ * de um peer não mudaram de forma perceptível entre os ciclos de telemetria.
+ */
+export function hasPeerNetworkStatsChanged(
+  prev: PeerNetworkStats | undefined,
+  next: PeerNetworkStats
+): boolean {
+  if (!prev) return true;
+  if (prev.health !== next.health) return true;
+  if (Math.abs(prev.rttMs - next.rttMs) >= 3) return true;
+  if (Math.abs(prev.packetLossPct - next.packetLossPct) >= 0.2) return true;
+  if (Math.abs(prev.fps - next.fps) >= 2) return true;
+  if (Math.abs(prev.inboundKbps - next.inboundKbps) >= 25) return true;
+  if (Math.abs(prev.outboundKbps - next.outboundKbps) >= 25) return true;
+  return false;
+}
+
+/**
+ * Remove transferências de arquivo incompletas presas na memória após maxAgeMs.
+ */
+export function pruneExpiredIncomingChunks<T extends { createdAt: number }>(
+  map: Map<string, T>,
+  now: number,
+  maxAgeMs = 60_000
+): number {
+  let removed = 0;
+  for (const [key, value] of map.entries()) {
+    if (now - value.createdAt > maxAgeMs) {
+      map.delete(key);
+      removed++;
+    }
+  }
+  return removed;
+}
+
 export interface RemotePeer {
   id: string;
   nickname: string;
@@ -359,6 +395,7 @@ export class WebRtcEngine {
     {
       chunks: string[];
       total: number;
+      createdAt: number;
       msg: { id: string; senderName: string; text: string; timestamp: number; attachmentMeta: any };
     }
   >();
@@ -2174,9 +2211,11 @@ export class WebRtcEngine {
             attachmentMeta,
           } = data;
           if (!this.incomingChunksMap.has(msgId)) {
+            pruneExpiredIncomingChunks(this.incomingChunksMap, Date.now());
             this.incomingChunksMap.set(msgId, {
               chunks: new Array(totalChunks),
               total: totalChunks,
+              createdAt: Date.now(),
               msg: { id: msgId, senderName, text, timestamp, attachmentMeta },
             });
           }
@@ -2665,7 +2704,7 @@ export class WebRtcEngine {
       return;
     }
 
-    const profile = getVideoQualityProfile(resolution, fps);
+    const profile = getVideoQualityProfile(resolution, fps, this.networkProfile);
     const videoTrack = this.localScreenStream.getVideoTracks()[0];
 
     if (videoTrack) {
@@ -2674,8 +2713,8 @@ export class WebRtcEngine {
           videoTrack.contentHint = 'motion';
         }
         await videoTrack.applyConstraints({
-          width: { ideal: profile.width },
-          height: { ideal: profile.height },
+          width: { ideal: profile.width, max: profile.width },
+          height: { ideal: profile.height, max: profile.height },
           frameRate: { ideal: fps, max: fps },
         });
       } catch (err) {
@@ -2710,7 +2749,7 @@ export class WebRtcEngine {
     this.currentResolution = resolution;
     this.currentFps = fps;
 
-    const profile = getVideoQualityProfile(resolution, fps);
+    const profile = getVideoQualityProfile(resolution, fps, this.networkProfile);
     const isAndroidOrQuest = isAndroidEnvironment() || isMetaQuestDevice();
 
     let stream: MediaStream;
@@ -2732,9 +2771,9 @@ export class WebRtcEngine {
         try {
           stream = await navigator.mediaDevices.getDisplayMedia({
             video: {
-              width: { ideal: profile.width },
-              height: { ideal: profile.height },
-              frameRate: { ideal: fps },
+              width: { ideal: profile.width, max: profile.width },
+              height: { ideal: profile.height, max: profile.height },
+              frameRate: { ideal: fps, max: fps },
             } as any,
             audio: true,
           });
@@ -2772,20 +2811,26 @@ export class WebRtcEngine {
         throw new Error('API navigator.mediaDevices.getDisplayMedia não suportada pelo navegador.');
       }
 
+      // No Windows Tauri com WASAPI ativo, pede audio: false ao Chromium para não
+      // instanciar um segundo loopback de sistema operacional descartado logo em seguida.
+      const shouldRequestBrowserAudio = !(isTauriEnvironment() && useWasapiAudio);
+
       stream = await navigator.mediaDevices.getDisplayMedia({
         video: {
-          width: { ideal: profile.width },
-          height: { ideal: profile.height },
+          width: { ideal: profile.width, max: profile.width },
+          height: { ideal: profile.height, max: profile.height },
           frameRate: { ideal: fps, max: fps },
           cursor: 'motion',
         } as any,
-        audio: {
-          echoCancellation: false,
-          noiseSuppression: false,
-          autoGainControl: false,
-          channelCount: 2,
-          sampleRate: 48000,
-        } as any,
+        audio: shouldRequestBrowserAudio
+          ? ({
+              echoCancellation: false,
+              noiseSuppression: false,
+              autoGainControl: false,
+              channelCount: 2,
+              sampleRate: 48000,
+            } as any)
+          : false,
       });
     }
 
@@ -2959,7 +3004,7 @@ export class WebRtcEngine {
     wasapiAudioBridge.resetClock();
     this.currentResolution = resolution;
     this.currentFps = fps;
-    const profile = getVideoQualityProfile(resolution, fps);
+    const profile = getVideoQualityProfile(resolution, fps, this.networkProfile);
 
     const { stream, label } = await captureQuestPassthroughPovStream(
       profile.width,
@@ -3005,7 +3050,7 @@ export class WebRtcEngine {
     this.detectedWindowPid = 0;
     this.detectedWindowInfo = null;
     this.callbacks.onDetectedWindowChange?.(null);
-    wasapiAudioBridge.resetClock();
+    wasapiAudioBridge.suspend();
     androidAudioEngine.stop();
     if (isTauriEnvironment()) {
       stopNativeProcessAudio().catch(() => {});
@@ -3065,7 +3110,7 @@ export class WebRtcEngine {
     const kind = options.kind || 'webcam';
     const resolution = options.resolution || (kind === 'capture_card' ? '1080p' : '720p');
     const fps = options.fps || (kind === 'capture_card' ? 60 : 30);
-    const profile = getVideoQualityProfile(resolution, fps);
+    const profile = getVideoQualityProfile(resolution, fps, this.networkProfile);
 
     // Webcams nunca capturam áudio (apenas vídeo). Placas de captura permitem enviar áudio HDMI/USB junto com o vídeo.
     let audioDeviceId =
@@ -3699,12 +3744,40 @@ export class WebRtcEngine {
     if (this.statsInterval) return;
     this.statsInterval = setInterval(async () => {
       const now = Date.now();
+      if (this.incomingChunksMap.size > 0) {
+        pruneExpiredIncomingChunks(this.incomingChunksMap, now);
+      }
+
+      // Quando não há nenhum peer conectado e a aba está oculta (ex: usuário dentro do jogo),
+      // pula totalmente a coleta e evita re-renderizações desnecessárias no React.
+      const isDocumentHidden = typeof document !== 'undefined' && document.hidden;
+      if (this.peers.size === 0) {
+        if (isDocumentHidden || !this.isBroadcastingScreen) {
+          return;
+        }
+        const d = new Date(now);
+        const timeLabel = `${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
+        this.callbacks.onStatsUpdate?.({
+          timestamp: now,
+          timeLabel,
+          bitrateKbps: 0,
+          inboundKbps: 0,
+          outboundKbps: 0,
+          packetLossPct: 0,
+          rttMs: 0,
+          fps: this.currentFps,
+          activePeers: 0,
+        });
+        return;
+      }
+
       let totalInboundKbps = 0;
       let totalOutboundKbps = 0;
       let maxPacketLossPct = 0;
       let maxRttMs = 0;
       let maxFps = 0;
       let connectedPeersCount = 0;
+      let anyPeerStatsChanged = false;
 
       for (const [peerId, peerEntry] of this.peers.entries()) {
         try {
@@ -3811,8 +3884,7 @@ export class WebRtcEngine {
             }
           }
 
-          // Atualiza as estatísticas individuais no registro do peer
-          peerEntry.info.networkStats = {
+          const nextPeerStats: PeerNetworkStats = {
             rttMs,
             packetLossPct,
             bitrateKbps: peerBitrateKbps,
@@ -3823,6 +3895,11 @@ export class WebRtcEngine {
             lastUpdated: now,
             health,
           };
+
+          if (hasPeerNetworkStatsChanged(peerEntry.info.networkStats, nextPeerStats)) {
+            anyPeerStatsChanged = true;
+          }
+          peerEntry.info.networkStats = nextPeerStats;
 
           totalInboundKbps += peerInboundKbps;
           totalOutboundKbps += peerOutboundKbps;
@@ -3879,9 +3956,13 @@ export class WebRtcEngine {
         });
       }
 
-      // Notifica a UI com a lista atualizada de peers contendo suas estatísticas individuais
-      if (connectedPeersCount > 0) {
+      // Só notifica o React quando algum peer teve variação real nas métricas e a janela não está oculta
+      if (connectedPeersCount > 0 && anyPeerStatsChanged && !isDocumentHidden) {
         this.emitPeersChange();
+      }
+
+      if (isDocumentHidden) {
+        return;
       }
 
       const d = new Date(now);
@@ -3898,7 +3979,7 @@ export class WebRtcEngine {
         fps: maxFps || (this.isBroadcastingScreen ? this.currentFps : 0),
         activePeers: connectedPeersCount,
       });
-    }, 1500);
+    }, 2500);
   }
 
   private closeWsOnly() {
@@ -3940,9 +4021,11 @@ export class WebRtcEngine {
       clearInterval(this.statsInterval);
       this.statsInterval = null;
     }
+    this.incomingChunksMap.clear();
     this.cleanupPeersOnly();
     this.stopScreenShare();
     this.stopWebcam();
+    wasapiAudioBridge.suspend();
     this.myPeerId = null;
     this.emitPeersChange();
   }

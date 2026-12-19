@@ -270,7 +270,7 @@ export async function getAppSystemInfo(): Promise<AppSystemInfo> {
     return await invokeTauri<AppSystemInfo>('get_app_system_info');
   }
   return {
-    current_version: '1.2.3',
+    current_version: '1.2.4',
     exe_path: 'Modo Web (Navegador)',
     cloudflared: {
       installed: false,
@@ -330,7 +330,7 @@ export async function checkGithubUpdate(
       repo: effectiveRepo,
     });
     // Garante validação semântica estrita também no lado TypeScript (latest > current)
-    res.has_update = isStrictlyNewerVersion(res.current_version || '1.2.3', res.latest_version);
+    res.has_update = isStrictlyNewerVersion(res.current_version || '1.2.4', res.latest_version);
     if (preferApk && res.apk_download_url) {
       res.download_url = res.apk_download_url;
       res.asset_name = res.apk_asset_name || res.asset_name;
@@ -358,7 +358,7 @@ export async function checkGithubUpdate(
     throw new Error(`GitHub API retornou status ${resp.status} para '${repo}'.`);
   }
   const json = await resp.json();
-  const currentVersion = '1.2.3';
+  const currentVersion = '1.2.4';
   const latestVersion = json.tag_name || currentVersion;
 
   let exeDownloadUrl: string | null = null;
@@ -744,13 +744,14 @@ export async function setAppWindowLayoutMode(
   }
 }
 
-// Obtém a preferência salva do Modo Anti-Tela Preta para Streaming (Disney+, Netflix, etc.) - Ativo por padrão
+// Obtém a preferência salva do Modo Anti-Tela Preta para Streaming (Disney+, Netflix, etc.)
+// Desativado por padrão para preservar 100% do Independent Flip / FPS nativo em jogos; ative apenas ao transmitir navegadores DRM.
 export function getAntiBlackScreenPreference(): boolean {
   try {
     const val = localStorage.getItem('sc_anti_black_screen');
-    return val === null ? true : val === 'true';
+    return val === 'true';
   } catch {
-    return true;
+    return false;
   }
 }
 

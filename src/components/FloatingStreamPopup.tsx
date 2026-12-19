@@ -130,6 +130,7 @@ export function getPopupWindowParamsFromUrl(): PopupWindowUrlParams | null {
 
 interface PopupIpcEnvelope {
   msgId: string;
+  sentAt?: number;
   streamId: string;
   type:
     | 'POPUP_READY'
@@ -144,17 +145,75 @@ interface PopupIpcEnvelope {
   payload?: any;
 }
 
-function sendPopupIpcMessage(msg: Omit<PopupIpcEnvelope, 'msgId'>) {
+/**
+ * Fila segura de candidatos ICE para WebRTC loopback entre janela principal e popup:
+ * impede que candidatos locais (127.0.0.1) que chegam em <1ms sejam descartados
+ * antes de `setRemoteDescription()` terminar.
+ */
+export function createPopupIceCandidateQueue<T = RTCIceCandidateInit>() {
+  let remoteReady = false;
+  const pending: T[] = [];
+
+  return {
+    enqueueOrApply(candidate: T, apply: (c: T) => void | Promise<void>) {
+      if (remoteReady) {
+        void apply(candidate);
+      } else {
+        pending.push(candidate);
+      }
+    },
+    markRemoteReadyAndFlush(apply: (c: T) => void | Promise<void>): number {
+      remoteReady = true;
+      const items = pending.splice(0, pending.length);
+      for (const item of items) {
+        void apply(item);
+      }
+      return items.length;
+    },
+    reset() {
+      remoteReady = false;
+      pending.length = 0;
+    },
+    pendingCount() {
+      return pending.length;
+    },
+  };
+}
+
+/**
+ * Evita que um evento `POPUP_HOST_CLOSE` antigo de uma janela fechada antes
+ * encerre acidentalmente uma janela popup recém-aberta.
+ */
+export function shouldIgnoreStalePopupClose(
+  sentAt: number | undefined,
+  mountedAt: number
+): boolean {
+  return typeof sentAt === 'number' && sentAt < mountedAt - 150;
+}
+
+let sharedPopupBc: BroadcastChannel | null = null;
+function getSharedPopupChannel(): BroadcastChannel | null {
+  if (typeof BroadcastChannel === 'undefined') return null;
+  if (!sharedPopupBc) {
+    try {
+      sharedPopupBc = new BroadcastChannel(POPUP_CHANNEL_NAME);
+    } catch {
+      return null;
+    }
+  }
+  return sharedPopupBc;
+}
+
+function sendPopupIpcMessage(msg: Omit<PopupIpcEnvelope, 'msgId' | 'sentAt'>) {
   const fullMsg: PopupIpcEnvelope = {
     ...msg,
+    sentAt: Date.now(),
     msgId: `${Date.now()}_${Math.random().toString(36).slice(2, 9)}`,
   };
 
-  // 1. BroadcastChannel nativo (instantâneo quando na mesma origem)
+  // 1. BroadcastChannel reutilizado (evita abrir/fechar canal a cada mensagem)
   try {
-    const bc = new BroadcastChannel(POPUP_CHANNEL_NAME);
-    bc.postMessage(fullMsg);
-    bc.close();
+    getSharedPopupChannel()?.postMessage(fullMsg);
   } catch {}
 
   // 2. Relay IPC via Tauri Backend (garante entrega entre quaisquer WebviewWindows nativas)
@@ -229,7 +288,8 @@ function subscribePopupIpcMessages(
 export function openExternalStreamWindowSync(
   streamId: string,
   title = 'Transmissão Destacada',
-  userName = 'DisCrab'
+  userName = 'DisCrab',
+  onOpenFailed?: (errMsg?: string) => void
 ): void {
   if (isTauriEnvironment()) {
     invoke('open_stream_popup_window', {
@@ -238,6 +298,7 @@ export function openExternalStreamWindowSync(
       userName,
     }).catch((err) => {
       console.error('[Popup] Erro ao abrir janela nativa do SO:', err);
+      onOpenFailed?.(typeof err === 'string' ? err : err?.message || String(err));
     });
     return;
   }
@@ -277,9 +338,12 @@ export function openExternalStreamWindowSync(
     if (extWin) {
       externalBrowserWindowsMap.set(streamId, extWin);
       extWin.focus();
+    } else {
+      onOpenFailed?.('Popup bloqueado pelo navegador');
     }
-  } catch (err) {
+  } catch (err: any) {
     console.warn('[Popup] Falha ao abrir janela popup no navegador:', err);
+    onOpenFailed?.(err?.message || String(err));
   }
 }
 
@@ -412,7 +476,10 @@ export const FloatingStreamPopup: React.FC<FloatingStreamPopupProps> = ({
     onToggleMirror,
   };
 
-  const startLoopbackOffer = useCallback(async () => {
+  const hostIceQueueRef = useRef(createPopupIceCandidateQueue<RTCIceCandidateInit>());
+  const lastOfferSentAtRef = useRef<number>(0);
+
+  const startLoopbackOffer = useCallback(async (force = false) => {
     const currentStream = streamRef.current;
     if (!currentStream) {
       sendPopupIpcMessage({
@@ -422,6 +489,23 @@ export const FloatingStreamPopup: React.FC<FloatingStreamPopupProps> = ({
       });
       return;
     }
+
+    // Evita derrubar uma negociação loopback ainda em andamento quando POPUP_READY chega repetido
+    const now = Date.now();
+    if (
+      !force &&
+      pcRef.current &&
+      (pcRef.current.signalingState === 'have-local-offer' ||
+        pcRef.current.iceConnectionState === 'checking' ||
+        pcRef.current.iceConnectionState === 'connected' ||
+        pcRef.current.iceConnectionState === 'completed') &&
+      now - lastOfferSentAtRef.current < 1500
+    ) {
+      return;
+    }
+
+    lastOfferSentAtRef.current = now;
+    hostIceQueueRef.current.reset();
 
     try {
       if (pcRef.current) {
@@ -476,25 +560,29 @@ export const FloatingStreamPopup: React.FC<FloatingStreamPopupProps> = ({
 
   // Escuta mensagens da Nova Janela Nativa e evento de fechamento do SO
   useEffect(() => {
+    const applyHostIceCandidate = async (candidateInit: RTCIceCandidateInit) => {
+      const pc = pcRef.current;
+      if (!pc) return;
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(candidateInit));
+      } catch {}
+    };
+
     const unsubscribeIpc = subscribePopupIpcMessages(id, async (msg) => {
       if (msg.type === 'POPUP_READY') {
-        await startLoopbackOffer();
+        await startLoopbackOffer(Boolean(msg.payload?.force));
       } else if (msg.type === 'POPUP_ANSWER' && msg.payload?.sdp) {
         const pc = pcRef.current;
         if (pc && pc.signalingState === 'have-local-offer') {
           try {
             await pc.setRemoteDescription(new RTCSessionDescription(msg.payload.sdp));
+            hostIceQueueRef.current.markRemoteReadyAndFlush(applyHostIceCandidate);
           } catch (err) {
             console.warn('[PopupHostBridge] Erro ao aplicar POPUP_ANSWER:', err);
           }
         }
       } else if (msg.type === 'POPUP_ICE_FROM_VIEW' && msg.payload) {
-        const pc = pcRef.current;
-        if (pc) {
-          try {
-            await pc.addIceCandidate(new RTCIceCandidate(msg.payload));
-          } catch {}
-        }
+        hostIceQueueRef.current.enqueueOrApply(msg.payload, applyHostIceCandidate);
       } else if (msg.type === 'POPUP_CONTROL' && msg.payload) {
         const { action, value } = msg.payload;
         if (action === 'volume' && typeof value === 'number') {
@@ -557,17 +645,19 @@ export const FloatingStreamPopup: React.FC<FloatingStreamPopupProps> = ({
     };
   }, [id, startLoopbackOffer]);
 
-  // Se as faixas do MediaStream mudarem (ex: áudio WASAPI entrou ou trocou de janela), renegocia automaticamente
+  // Se as faixas do MediaStream mudarem após o popup já ter sinalizado pronto, renegocia automaticamente
   const streamTracksKey = stream
     ? stream
         .getTracks()
         .map((t) => `${t.kind}:${t.id}:${t.readyState}`)
         .join('|')
     : '';
+  const prevTracksKeyRef = useRef<string>(streamTracksKey);
 
   useEffect(() => {
-    if (stream) {
-      startLoopbackOffer();
+    if (stream && prevTracksKeyRef.current !== streamTracksKey) {
+      prevTracksKeyRef.current = streamTracksKey;
+      startLoopbackOffer(true);
     }
   }, [stream, streamTracksKey, startLoopbackOffer]);
 
@@ -659,9 +749,23 @@ export const StandalonePopupWindowView: React.FC<{
 
   // Configura receptor WebRTC Loopback e comunicação IPC com a janela principal
   useEffect(() => {
+    const mountedAt = Date.now();
     let hasReceivedStream = false;
+    let lastOfferReceivedAt = 0;
+    const viewIceQueue = createPopupIceCandidateQueue<RTCIceCandidateInit>();
+
+    const applyViewIceCandidate = async (candidateInit: RTCIceCandidateInit) => {
+      const pc = pcRef.current;
+      if (!pc) return;
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(candidateInit));
+      } catch {}
+    };
 
     const handleOffer = async (sdp: RTCSessionDescriptionInit, incomingMeta?: PopupStreamMetadata) => {
+      lastOfferReceivedAt = Date.now();
+      viewIceQueue.reset();
+
       if (incomingMeta) {
         setMeta(incomingMeta);
       }
@@ -704,6 +808,8 @@ export const StandalonePopupWindowView: React.FC<{
         };
 
         await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+        viewIceQueue.markRemoteReadyAndFlush(applyViewIceCandidate);
+
         const answer = await pc.createAnswer();
         const stereoSdp = applyStereoOpusToSdp(answer.sdp || '');
         await pc.setLocalDescription({
@@ -731,16 +837,17 @@ export const StandalonePopupWindowView: React.FC<{
         await handleOffer(msg.payload.sdp, msg.payload.meta);
       } else if (msg.type === 'POPUP_HOST_PING') {
         if (msg.payload) setMeta(msg.payload);
-        sendPopupIpcMessage({ streamId, type: 'POPUP_READY' });
-      } else if (msg.type === 'POPUP_ICE_FROM_HOST' && msg.payload) {
-        if (pcRef.current) {
-          try {
-            await pcRef.current.addIceCandidate(new RTCIceCandidate(msg.payload));
-          } catch {}
+        if (!hasReceivedStream && Date.now() - lastOfferReceivedAt > 1500) {
+          sendPopupIpcMessage({ streamId, type: 'POPUP_READY' });
         }
+      } else if (msg.type === 'POPUP_ICE_FROM_HOST' && msg.payload) {
+        viewIceQueue.enqueueOrApply(msg.payload, applyViewIceCandidate);
       } else if (msg.type === 'POPUP_META' && msg.payload) {
         setMeta(msg.payload);
       } else if (msg.type === 'POPUP_HOST_CLOSE') {
+        if (shouldIgnoreStalePopupClose(msg.sentAt, mountedAt)) {
+          return;
+        }
         if (isTauriEnvironment()) {
           invoke('close_stream_popup_window', { streamId }).catch(() => {});
         } else {
@@ -749,13 +856,21 @@ export const StandalonePopupWindowView: React.FC<{
       }
     });
 
-    // Envia POPUP_READY imediatamente e repete até o stream conectar
+    // Envia POPUP_READY imediatamente e só reenvia se nenhuma oferta estiver em andamento
     sendPopupIpcMessage({ streamId, type: 'POPUP_READY' });
-    const retryInterval = setInterval(() => {
-      if (!hasReceivedStream) {
-        sendPopupIpcMessage({ streamId, type: 'POPUP_READY' });
+    let retryInterval: ReturnType<typeof setInterval> | null = setInterval(() => {
+      if (hasReceivedStream) {
+        if (retryInterval) {
+          clearInterval(retryInterval);
+          retryInterval = null;
+        }
+        return;
       }
-    }, 550);
+      if (lastOfferReceivedAt > 0 && Date.now() - lastOfferReceivedAt < 2500) {
+        return;
+      }
+      sendPopupIpcMessage({ streamId, type: 'POPUP_READY', payload: { force: lastOfferReceivedAt > 0 } });
+    }, 900);
 
     const handleBeforeUnload = () => {
       sendPopupIpcMessage({
@@ -767,13 +882,20 @@ export const StandalonePopupWindowView: React.FC<{
     window.addEventListener('beforeunload', handleBeforeUnload);
 
     return () => {
-      clearInterval(retryInterval);
+      if (retryInterval) {
+        clearInterval(retryInterval);
+        retryInterval = null;
+      }
       window.removeEventListener('beforeunload', handleBeforeUnload);
       unsubscribe();
       if (pcRef.current) {
         try {
           pcRef.current.close();
         } catch {}
+      }
+      if (audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
+        audioCtxRef.current.close().catch(() => {});
+        audioCtxRef.current = null;
       }
     };
   }, [streamId]);
@@ -843,6 +965,9 @@ export const StandalonePopupWindowView: React.FC<{
       boostSourceRef.current = null;
       boostGainRef.current = null;
       boostStreamRef.current = null;
+    }
+    if (audioCtxRef.current && audioCtxRef.current.state === 'running') {
+      audioCtxRef.current.suspend().catch(() => {});
     }
   }, [meta.volume, meta.isMuted, meta.isSelf, remoteStream, streamRev]);
 
@@ -1039,7 +1164,7 @@ export const StandalonePopupWindowView: React.FC<{
 
           {/* Reconectar Loopback */}
           <button
-            onClick={() => sendPopupIpcMessage({ streamId, type: 'POPUP_READY' })}
+            onClick={() => sendPopupIpcMessage({ streamId, type: 'POPUP_READY', payload: { force: true } })}
             className="p-1.5 rounded text-neutral-400 hover:text-cyan-300 hover:bg-neutral-800 transition-colors cursor-pointer"
             title="Ressincronizar vídeo da janela"
           >
@@ -1173,13 +1298,13 @@ export const StandalonePopupWindowView: React.FC<{
 
         {/* Badges de Status */}
         <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5 pointer-events-none">
-          <span className="text-[10px] bg-neutral-950/80 backdrop-blur border border-neutral-800 px-2 py-0.5 rounded text-white flex items-center gap-1">
+          <span className="text-[10px] bg-neutral-950/90 border border-neutral-800 px-2 py-0.5 rounded text-white flex items-center gap-1">
             <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
             {qualityPreset === 'auto' ? `${meta.resolution} · ${meta.fps}fps` : qualityPreset}
           </span>
 
           {meta.hasIsolatedAudio && (
-            <span className="text-[10px] bg-cyan-950/90 border border-cyan-800 text-cyan-300 px-2 py-0.5 rounded backdrop-blur flex items-center gap-1">
+            <span className="text-[10px] bg-cyan-950/95 border border-cyan-800 text-cyan-300 px-2 py-0.5 rounded flex items-center gap-1">
               <Sparkles className="w-2.5 h-2.5 text-cyan-400" />
               {meta.processName || 'WASAPI'}
             </span>

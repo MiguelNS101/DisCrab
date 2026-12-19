@@ -27,6 +27,12 @@ import {
   saveVideoColorSettings,
 } from '../services/webrtc/VideoColorProcessor';
 import { VideoColorControlsPanel } from './VideoColorControlsPanel';
+import {
+  acquireSharedAudioMeter,
+  computeTimeDomainRms,
+  shouldPauseVisualWork,
+  suspendSharedAudioMeterContext,
+} from '../services/audioMeterService';
 
 interface AudioWaveformVisualizerProps {
   stream?: MediaStream | null;
@@ -93,54 +99,42 @@ const AudioWaveformVisualizer: React.FC<AudioWaveformVisualizerProps> = ({
       return;
     }
 
-    let audioCtx: AudioContext | null = null;
-    let sourceNode: MediaStreamAudioSourceNode | null = null;
-    let analyser: AnalyserNode | null = null;
-    let rafId = 0;
-    let lastActiveState = false;
-
-    try {
-      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-      audioCtx = new AudioCtx({ latencyHint: 'interactive' });
-      const audioOnlyStream = new MediaStream(audioTracks);
-      sourceNode = audioCtx.createMediaStreamSource(audioOnlyStream);
-      analyser = audioCtx.createAnalyser();
-      analyser.fftSize = 64;
-      analyser.smoothingTimeConstant = 0.74;
-      // Conecta apenas ao AnalyserNode (NÃO conecta ao destination para jamais duplicar áudio ou causar eco)
-      sourceNode.connect(analyser);
-    } catch {
+    const meter = acquireSharedAudioMeter(audioTracks);
+    if (!meter) {
       drawIdleBars(false);
       return;
     }
 
-    const freqData = new Uint8Array(analyser.frequencyBinCount);
-    const timeData = new Uint8Array(analyser.fftSize);
-    let lastDrawTime = 0;
+    let lastActiveState = false;
+    let isWindowFocused = typeof document !== 'undefined' ? document.hasFocus() : true;
 
-    const renderFrame = (now: number) => {
-      if (!analyser || !canvas) return;
+    const handleFocus = () => {
+      isWindowFocused = true;
+    };
+    const handleBlur = () => {
+      isWindowFocused = false;
+      suspendSharedAudioMeterContext();
+    };
+    const handleVisibility = () => {
+      if (document.hidden) {
+        suspendSharedAudioMeterContext();
+      }
+    };
 
-      if (document.hidden || now - lastDrawTime < 50) {
-        rafId = requestAnimationFrame(renderFrame);
+    window.addEventListener('focus', handleFocus);
+    window.addEventListener('blur', handleBlur);
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    const renderFrame = () => {
+      if (shouldPauseVisualWork(typeof document !== 'undefined' && document.hidden, isWindowFocused)) {
         return;
       }
-      lastDrawTime = now;
 
-      if (audioCtx && audioCtx.state === 'suspended') {
-        audioCtx.resume().catch(() => {});
-      }
+      meter.resumeIfNeeded();
+      meter.analyser.getByteFrequencyData(meter.freqData);
+      meter.analyser.getByteTimeDomainData(meter.timeData);
 
-      analyser.getByteFrequencyData(freqData);
-      analyser.getByteTimeDomainData(timeData);
-
-      // Calcula energia RMS do sinal no domínio do tempo para saber se há som real sendo capturado/transmitido
-      let sumSquares = 0;
-      for (let i = 0; i < timeData.length; i++) {
-        const centered = (timeData[i] - 128) / 128;
-        sumSquares += centered * centered;
-      }
-      const rms = Math.sqrt(sumSquares / timeData.length);
+      const rms = computeTimeDomainRms(meter.timeData);
       const activeNow = rms > 0.012;
       if (activeNow !== lastActiveState) {
         lastActiveState = activeNow;
@@ -157,10 +151,16 @@ const AudioWaveformVisualizer: React.FC<AudioWaveformVisualizerProps> = ({
       const effectivelyMuted = !isSelf && isMuted;
 
       for (let i = 0; i < barCount; i++) {
-        const binIndex = Math.min(freqData.length - 1, Math.floor((i * (freqData.length * 0.75)) / barCount));
-        const freqVal = freqData[binIndex] / 255;
-        const timeIdx = Math.min(timeData.length - 1, Math.floor((i * timeData.length) / barCount));
-        const waveDeviation = Math.abs(timeData[timeIdx] - 128) / 128;
+        const binIndex = Math.min(
+          meter.freqData.length - 1,
+          Math.floor((i * (meter.freqData.length * 0.75)) / barCount)
+        );
+        const freqVal = meter.freqData[binIndex] / 255;
+        const timeIdx = Math.min(
+          meter.timeData.length - 1,
+          Math.floor((i * meter.timeData.length) / barCount)
+        );
+        const waveDeviation = Math.abs(meter.timeData[timeIdx] - 128) / 128;
 
         const combined = Math.min(1, freqVal * 0.75 + waveDeviation * 0.85);
         const minBarH = 3;
@@ -194,19 +194,17 @@ const AudioWaveformVisualizer: React.FC<AudioWaveformVisualizerProps> = ({
         ctx2d.roundRect(x, y, barWidth, barH, 1.5);
         ctx2d.fill();
       }
-
-      rafId = requestAnimationFrame(renderFrame);
     };
 
-    rafId = requestAnimationFrame(renderFrame);
+    renderFrame();
+    const timer = setInterval(renderFrame, 75);
 
     return () => {
-      if (rafId) cancelAnimationFrame(rafId);
-      try {
-        sourceNode?.disconnect();
-        analyser?.disconnect();
-        audioCtx?.close();
-      } catch {}
+      clearInterval(timer);
+      window.removeEventListener('focus', handleFocus);
+      window.removeEventListener('blur', handleBlur);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      meter.release();
     };
   }, [stream, isWatched, isMuted, isSelf, hasLiveAudioTrack, tracksKey]);
 
@@ -389,6 +387,34 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
   const viewerWarmthNorm = activeColorSettings.warmth / 50;
 
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
+  const [manualSelfPreviewPaused, setManualSelfPreviewPaused] = useState(false);
+  const [isWindowHiddenOrBlurred, setIsWindowHiddenOrBlurred] = useState(false);
+  const attachedTracksKeyRef = useRef<string>('');
+
+  // Auto-pausa a prévia local do próprio vídeo quando o usuário minimiza ou dá Alt+Tab para um jogo (economiza GPU mantendo 100% da live ativa para amigos)
+  useEffect(() => {
+    if (!isSelf) return;
+    const updateBgState = () => {
+      setIsWindowHiddenOrBlurred(
+        (typeof document !== 'undefined' && document.hidden) ||
+          (typeof document !== 'undefined' && !document.hasFocus())
+      );
+    };
+    const onFocus = () => setIsWindowHiddenOrBlurred(false);
+    const onBlur = () => setIsWindowHiddenOrBlurred(true);
+
+    updateBgState();
+    document.addEventListener('visibilitychange', updateBgState);
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      document.removeEventListener('visibilitychange', updateBgState);
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [isSelf]);
+
+  const isSelfPreviewSuspended = isSelf && (manualSelfPreviewPaused || isWindowHiddenOrBlurred);
 
   // Assinatura reativa das faixas (vídeo + áudio) para re-vincular imediatamente caso a faixa de áudio chegue alguns ms depois do vídeo
   const streamTracksKey = stream
@@ -404,47 +430,49 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
   const boostSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const boostStreamKeyRef = useRef<string>('');
 
-  // Vincula o MediaStream nativo da RTCPeerConnection ao elemento <video> sempre que o stream ou suas faixas mudam
+  // Vincula o MediaStream nativo da RTCPeerConnection ao elemento <video> somente quando necessário
   useEffect(() => {
     const el = videoRef.current;
-    if (el && stream && isWatched && !isPoppedOut) {
+    if (el && stream && isWatched && !isPoppedOut && !isSelfPreviewSuspended) {
       stream.getTracks().forEach((t) => {
         t.enabled = true;
       });
 
-      if (el.srcObject !== stream) {
+      const needsRebind =
+        el.srcObject !== stream || attachedTracksKeyRef.current !== streamTracksKey;
+      if (needsRebind) {
         el.srcObject = stream;
-      } else {
-        // Força o elemento <video> do Chromium a reconhecer novas faixas de áudio adicionadas ao MediaStream
-        el.srcObject = stream;
+        attachedTracksKeyRef.current = streamTracksKey;
       }
 
       const targetMuted = isSelf ? true : isMuted;
       el.muted = targetMuted;
       el.volume = isSelf ? 0 : Math.max(0, Math.min(1.0, isMuted ? 0 : volume / 100));
 
-      el.play()
-        .then(() => {
-          setAutoplayBlocked(false);
-        })
-        .catch(() => {
-          // Se o navegador bloqueou autoplay com áudio antes de clique do usuário, inicia o vídeo e desbloqueia no 1º clique
-          if (!targetMuted) {
-            setAutoplayBlocked(true);
-            el.muted = true;
-            el.play().catch(() => {});
-          }
-        });
+      if (el.paused || needsRebind) {
+        el.play()
+          .then(() => {
+            setAutoplayBlocked(false);
+          })
+          .catch(() => {
+            if (!targetMuted) {
+              setAutoplayBlocked(true);
+              el.muted = true;
+              el.play().catch(() => {});
+            }
+          });
+      }
     } else {
       if (el) {
         try {
           el.pause();
           el.srcObject = null;
+          attachedTracksKeyRef.current = '';
         } catch {}
       }
       setAutoplayBlocked(false);
     }
-  }, [stream, streamTracksKey, isWatched, isPoppedOut, isSelf]);
+  }, [stream, streamTracksKey, isWatched, isPoppedOut, isSelf, isSelfPreviewSuspended]);
 
   // Desbloqueia automaticamente o áudio assim que o usuário clicar em qualquer lugar da janela
   useEffect(() => {
@@ -516,6 +544,9 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
       boostSourceRef.current = null;
       boostGainRef.current = null;
       boostStreamKeyRef.current = '';
+    }
+    if (audioCtxRef.current && audioCtxRef.current.state === 'running') {
+      audioCtxRef.current.suspend().catch(() => {});
     }
   }, [volume, isMuted, isSelf, stream, streamTracksKey, isWatched, isPoppedOut, autoplayBlocked]);
 
@@ -639,7 +670,7 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
               </svg>
             )}
 
-            {stream ? (
+            {stream && !isSelfPreviewSuspended ? (
               <video
                 ref={videoRef}
                 autoPlay
@@ -650,6 +681,30 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
                   isMirrored ? 'scale-x-[-1]' : ''
                 }`}
               />
+            ) : stream && isSelfPreviewSuspended ? (
+              <div className="w-full h-full relative bg-neutral-950 flex items-center justify-center">
+                <div className="text-center space-y-2.5 p-4 font-mono">
+                  <div className="w-11 h-11 rounded-full bg-emerald-950/60 border border-emerald-700/70 flex items-center justify-center mx-auto text-emerald-400">
+                    <EyeOff className="w-5 h-5" />
+                  </div>
+                  <h4 className="text-xs font-bold text-emerald-300">
+                    Prévia Local Pausada (Economia Máxima de GPU/FPS)
+                  </h4>
+                  <p className="text-[11px] text-neutral-400 max-w-xs mx-auto leading-relaxed">
+                    Sua transmissão continua <strong className="text-white">100% AO VIVO</strong> para os amigos sem gastar GPU renderizando sua própria tela.
+                  </p>
+                  {manualSelfPreviewPaused && (
+                    <button
+                      type="button"
+                      onClick={() => setManualSelfPreviewPaused(false)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/50 text-cyan-300 text-xs font-semibold rounded cursor-pointer transition-colors"
+                    >
+                      <Eye className="w-3.5 h-3.5" />
+                      Reativar Prévia Local
+                    </button>
+                  )}
+                </div>
+              </div>
             ) : (
               /* Estado aguardando stream ou reconectando */
               <div className="w-full h-full relative bg-gradient-to-br from-neutral-950 via-neutral-900 to-cyan-950/40 flex items-center justify-center">
@@ -683,54 +738,54 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
               </div>
             )}
 
-            {/* Overlays Superior */}
+            {/* Overlays Superior (sem backdrop-blur para permitir Hardware Video Overlay MPO zero-copy) */}
             <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5 z-10 flex-wrap">
-              <span className="text-[10px] font-mono font-bold bg-neutral-950/80 backdrop-blur border border-neutral-800 px-2 py-0.5 rounded text-white flex items-center gap-1.5">
-                <span className="w-2 h-2 rounded-full bg-red-500 animate-pulse" />
+              <span className="text-[10px] font-mono font-bold bg-neutral-950/90 border border-neutral-800 px-2 py-0.5 rounded text-white flex items-center gap-1.5">
+                <span className="w-2 h-2 rounded-full bg-red-500" />
                 {userName} {isSelf && '(Você)'}
               </span>
 
               <span
-                className={`text-[10px] font-mono px-2 py-0.5 rounded backdrop-blur border ${
+                className={`text-[10px] font-mono px-2 py-0.5 rounded border ${
                   effectiveKind === 'capture_card'
-                    ? 'bg-emerald-950/80 border-emerald-700 text-emerald-300'
+                    ? 'bg-emerald-950/90 border-emerald-700 text-emerald-300'
                     : effectiveKind === 'webcam'
-                    ? 'bg-indigo-950/80 border-indigo-700 text-indigo-300'
-                    : 'bg-neutral-950/80 border-neutral-700 text-neutral-300'
+                    ? 'bg-indigo-950/90 border-indigo-700 text-indigo-300'
+                    : 'bg-neutral-950/90 border-neutral-700 text-neutral-300'
                 }`}
               >
                 {title} ({resolution}·{fps}fps)
               </span>
 
               {hasIsolatedAudio && (
-                <span className="text-[10px] font-mono bg-cyan-950/80 border border-cyan-800 text-cyan-300 px-2 py-0.5 rounded backdrop-blur flex items-center gap-1">
+                <span className="text-[10px] font-mono bg-cyan-950/90 border border-cyan-800 text-cyan-300 px-2 py-0.5 rounded flex items-center gap-1">
                   <Sparkles className="w-2.5 h-2.5 text-cyan-400" />
                   WASAPI {processName ? `[${processName}]` : 'Isolado'}
                 </span>
               )}
 
               {effectiveKind === 'capture_card' && hasAudioInStream && (
-                <span className="text-[10px] font-mono bg-emerald-950/85 border border-emerald-700 text-emerald-300 px-2 py-0.5 rounded backdrop-blur flex items-center gap-1">
+                <span className="text-[10px] font-mono bg-emerald-950/90 border border-emerald-700 text-emerald-300 px-2 py-0.5 rounded flex items-center gap-1">
                   <Volume2 className="w-2.5 h-2.5 text-emerald-400" />
                   Áudio Captura Estéreo
                 </span>
               )}
 
               {isMirrored && (
-                <span className="text-[10px] font-mono bg-indigo-950/80 border border-indigo-700 text-indigo-200 px-1.5 py-0.5 rounded backdrop-blur">
+                <span className="text-[10px] font-mono bg-indigo-950/90 border border-indigo-700 text-indigo-200 px-1.5 py-0.5 rounded">
                   Espelhado
                 </span>
               )}
 
               {canAdjustColor && isColorAdjusted && (
-                <span className="text-[10px] font-mono bg-amber-950/85 border border-amber-700/80 text-amber-200 px-1.5 py-0.5 rounded backdrop-blur flex items-center gap-1">
+                <span className="text-[10px] font-mono bg-amber-950/90 border border-amber-700/80 text-amber-200 px-1.5 py-0.5 rounded flex items-center gap-1">
                   <SunMedium className="w-2.5 h-2.5 text-amber-400" />
                   {activeColorSettings.hdmiRangeFix ? 'HDMI Fix' : 'Cor/Gama'}
                 </span>
               )}
 
               {!isSelf && connectionState && connectionState !== 'connected' && (
-                <span className="text-[10px] font-mono bg-amber-950/90 border border-amber-700 text-amber-300 px-2 py-0.5 rounded backdrop-blur flex items-center gap-1">
+                <span className="text-[10px] font-mono bg-amber-950/95 border border-amber-700 text-amber-300 px-2 py-0.5 rounded flex items-center gap-1">
                   <RefreshCw className="w-2.5 h-2.5 animate-spin" />
                   Reconectando P2P...
                 </span>
@@ -757,15 +812,33 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
               </button>
             )}
 
-            {/* Botões de Ação Superior Direito (Cor/Brilho + Inverter + Reset P2P + Popup + Tela Cheia + Encerrar Fonte) */}
+            {/* Botões de Ação Superior Direito (sem backdrop-blur para não forçar GPU readback sobre o vídeo) */}
             <div className="absolute top-2.5 right-2.5 flex items-center gap-1.5 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity z-10">
+              {isSelf && (
+                <button
+                  type="button"
+                  onClick={() => setManualSelfPreviewPaused((prev) => !prev)}
+                  className={`p-1.5 rounded border cursor-pointer transition-colors ${
+                    manualSelfPreviewPaused
+                      ? 'bg-emerald-600 border-emerald-400 text-black'
+                      : 'bg-neutral-950/90 hover:bg-neutral-800 text-neutral-300 border-neutral-800'
+                  }`}
+                  title={
+                    manualSelfPreviewPaused
+                      ? 'Reativar visualização local da sua própria tela'
+                      : 'Pausar prévia local para 0% de uso de GPU (sua live continua normal para os amigos)'
+                  }
+                >
+                  {manualSelfPreviewPaused ? <Eye className="w-4 h-4" /> : <EyeOff className="w-4 h-4" />}
+                </button>
+              )}
               {canAdjustColor && (
                 <button
                   onClick={() => setShowColorPanel((prev) => !prev)}
-                  className={`p-1.5 rounded border cursor-pointer backdrop-blur transition-colors ${
+                  className={`p-1.5 rounded border cursor-pointer transition-colors ${
                     showColorPanel || isColorAdjusted
-                      ? 'bg-amber-500/90 border-amber-300 text-black'
-                      : 'bg-neutral-950/80 hover:bg-neutral-800 text-neutral-300 border-neutral-800'
+                      ? 'bg-amber-500 border-amber-300 text-black'
+                      : 'bg-neutral-950/90 hover:bg-neutral-800 text-neutral-300 border-neutral-800'
                   }`}
                   title={
                     canAdjustBroadcastColor
@@ -779,10 +852,10 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
               {onToggleMirror && (
                 <button
                   onClick={onToggleMirror}
-                  className={`p-1.5 rounded border cursor-pointer backdrop-blur transition-colors ${
+                  className={`p-1.5 rounded border cursor-pointer transition-colors ${
                     isMirrored
-                      ? 'bg-indigo-600/90 border-indigo-400 text-white'
-                      : 'bg-neutral-950/80 hover:bg-neutral-800 text-neutral-300 border-neutral-800'
+                      ? 'bg-indigo-600 border-indigo-400 text-white'
+                      : 'bg-neutral-950/90 hover:bg-neutral-800 text-neutral-300 border-neutral-800'
                   }`}
                   title={isMirrored ? 'Desativar inversão horizontal (Normal)' : 'Inverter / Espelhar horizontalmente'}
                 >
@@ -792,7 +865,7 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
               {!isSelf && onResetConnection && (
                 <button
                   onClick={onResetConnection}
-                  className="p-1.5 bg-neutral-950/80 hover:bg-amber-950 text-neutral-300 hover:text-amber-300 rounded border border-neutral-800 hover:border-amber-700 cursor-pointer backdrop-blur"
+                  className="p-1.5 bg-neutral-950/90 hover:bg-amber-950 text-neutral-300 hover:text-amber-300 rounded border border-neutral-800 hover:border-amber-700 cursor-pointer"
                   title="Resetar e Reconectar este Stream P2P"
                 >
                   <RefreshCw className="w-4 h-4" />
@@ -801,7 +874,7 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
               {onOpenPopup && (
                 <button
                   onClick={onOpenPopup}
-                  className="p-1.5 bg-neutral-950/80 hover:bg-cyan-950 text-neutral-300 hover:text-cyan-300 rounded border border-neutral-800 hover:border-cyan-700 cursor-pointer backdrop-blur"
+                  className="p-1.5 bg-neutral-950/90 hover:bg-cyan-950 text-neutral-300 hover:text-cyan-300 rounded border border-neutral-800 hover:border-cyan-700 cursor-pointer"
                   title="Abrir em Janela Popup Flutuante"
                 >
                   <ExternalLink className="w-4 h-4" />
@@ -809,7 +882,7 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
               )}
               <button
                 onClick={toggleFullscreen}
-                className="p-1.5 bg-neutral-950/80 hover:bg-neutral-800 text-neutral-300 rounded border border-neutral-800 cursor-pointer backdrop-blur"
+                className="p-1.5 bg-neutral-950/90 hover:bg-neutral-800 text-neutral-300 rounded border border-neutral-800 cursor-pointer"
                 title={isFullscreen ? 'Sair da Tela Cheia' : 'Tela Cheia'}
               >
                 {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
@@ -817,7 +890,7 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
               {isSelf && type === 'webcam' && onSwitchCamera && (
                 <button
                   onClick={onSwitchCamera}
-                  className="p-1.5 bg-indigo-950/85 hover:bg-indigo-800 text-indigo-200 rounded border border-indigo-600 cursor-pointer backdrop-blur"
+                  className="p-1.5 bg-indigo-950/95 hover:bg-indigo-800 text-indigo-200 rounded border border-indigo-600 cursor-pointer"
                   title={
                     cameraFacingMode === 'environment'
                       ? 'Virar para a Câmera Frontal'
@@ -830,7 +903,7 @@ export const LivePlayer: React.FC<LivePlayerProps> = ({
               {isSelf && onStopLocalSource && (
                 <button
                   onClick={onStopLocalSource}
-                  className="p-1.5 bg-red-950/85 hover:bg-red-800 text-red-200 rounded border border-red-700 cursor-pointer backdrop-blur"
+                  className="p-1.5 bg-red-950/95 hover:bg-red-800 text-red-200 rounded border border-red-700 cursor-pointer"
                   title="Desligar esta fonte de vídeo"
                 >
                   <PowerOff className="w-4 h-4" />
